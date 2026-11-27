@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import base64
 import html as html_lib
+import time
 import io
 import json
 import re
@@ -114,6 +116,79 @@ BRAND = {
 }
 SEND_FROM = secret("email", "send_from", "support@sycomms.co.uk")  # every job sheet email goes from here
 DEMO = bool(secret("app", "demo_mode", False)) or secret("zoho") is None
+ASSIGN_FILE = DATA / "subbie_links.json"
+LINK_DAYS = {"1 day": 1, "3 days": 3, "7 days": 7, "14 days": 14}
+
+
+# =====================================================================
+#  SUBCONTRACTOR ("SUBBIE") LINKS
+#  The office creates a signed link for ONE job. The link carries the Zoho booking ID,
+#  the subbie's name and an expiry date, sealed with a secret key so it can't be edited
+#  or guessed. Whoever opens it sees that one job sheet and nothing else — no login,
+#  no diary, no other customers. Nothing needs storing, so links survive app restarts.
+# =====================================================================
+def _link_key():
+    k = secret("app", "link_secret") or secret("app", "admin_password")
+    return hashlib.sha256(("sycomms-subbie-links|" + str(k)).encode()).digest() if k else None
+
+
+def _b64(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).decode().rstrip("=")
+
+
+def _unb64(s_: str) -> bytes:
+    return base64.urlsafe_b64decode(s_ + "=" * (-len(s_) % 4))
+
+
+def make_subbie_token(payload: dict) -> str:
+    body = _b64(json.dumps(payload, separators=(",", ":")).encode())
+    sig = _b64(hmac.new(_link_key(), body.encode(), hashlib.sha256).digest()[:18])
+    return f"{body}.{sig}"
+
+
+def read_subbie_token(tok: str):
+    """(payload, None) for a genuine, in-date link; (None, reason) otherwise."""
+    key = _link_key()
+    if not key:
+        return None, "Subcontractor links aren't switched on for this app."
+    try:
+        body, sig = str(tok).strip().split(".", 1)
+        good = _b64(hmac.new(key, body.encode(), hashlib.sha256).digest()[:18])
+        if not hmac.compare_digest(good, sig):
+            return None, "This link isn't valid. Please check you've copied the whole link, or ask the office for a new one."
+        payload = json.loads(_unb64(body))
+    except Exception:
+        return None, "This link isn't valid. Please check you've copied the whole link, or ask the office for a new one."
+    if time.time() > float(payload.get("x") or 0):
+        return payload, "This link has expired. Please ask the office for a new one."
+    return payload, None
+
+
+def app_base_url():
+    u = secret("app", "public_url")
+    if u:
+        return str(u).rstrip("/")
+    try:
+        u = st.context.url or ""
+    except Exception:
+        u = ""
+    return u.split("?")[0].rstrip("/")
+
+
+def subbie_assignments():
+    try:
+        return json.loads(ASSIGN_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def record_assignment(job_id, info):
+    try:
+        data = subbie_assignments()
+        data[str(job_id)] = info
+        ASSIGN_FILE.write_text(json.dumps(data, default=str))
+    except OSError:
+        pass
 
 
 def engineer_names():
@@ -288,6 +363,20 @@ html,body,[class*="css"],.stApp,button,input,textarea,select{font-family:'Inter'
 .stButton button:disabled{opacity:.45;transform:none}
 [data-testid="stExpander"] details{background:var(--surface);border:1px solid var(--border)!important;border-radius:12px!important}
 [data-testid="stAlert"]{border-radius:12px!important}
+/* Dark styling for expander headers, alerts, code boxes and link buttons (doesn't rely on config.toml) */
+[data-testid="stExpander"] summary{background:var(--surface)!important;color:var(--text)!important}
+[data-testid="stExpander"] summary:hover{background:var(--surface-2)!important}
+[data-testid="stExpander"] summary *{color:var(--text)!important}
+[data-testid="stAlertContainer"]{background:rgba(124,131,255,.10)!important;border:1px solid rgba(124,131,255,.3)!important;border-radius:12px!important}
+[data-testid="stAlertContentSuccess"],[data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]){background:rgba(52,211,153,.10)!important;border-color:rgba(52,211,153,.35)!important}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]){background:rgba(251,191,36,.10)!important;border-color:rgba(251,191,36,.35)!important}
+[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]){background:rgba(248,113,113,.10)!important;border-color:rgba(248,113,113,.35)!important}
+[data-testid="stCode"] pre{background:var(--surface)!important;color:var(--accent-2)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important}
+[data-testid="stCode"] pre *{color:var(--accent-2)!important}
+[data-testid="stCode"] button,[data-testid="stCode"] div:has(> button){background:var(--surface-3)!important;color:var(--text)!important}
+[data-testid="stBaseLinkButton-secondary"]{background:var(--surface-2)!important;color:var(--text)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important;min-height:44px}
+[data-testid="stBaseLinkButton-secondary"] *{color:var(--text)!important}
+[data-testid="stBaseLinkButton-secondary"]:hover{border-color:var(--accent)!important}
 [data-testid="stCheckbox"] label p{font-size:.92rem}
 /* pills + segmented: bigger tap targets */
 [data-testid="stButtonGroup"] button{min-height:38px;border-radius:999px!important}
@@ -930,11 +1019,18 @@ def history(engineer_name, days=7):
     return out
 
 
-def done_job_ids():
+def done_job_ids(after=0.0, only_ok=False):
+    """IDs of jobs with a job sheet sent (only those sent after `after`, a unix time, if given;
+    with only_ok, only sends where nothing failed)."""
     ids = set()
     for p in HISTORY.glob("*.json"):
         try:
-            ids.add(json.loads(p.read_text()).get("job_id"))
+            rec = json.loads(p.read_text())
+            if after and datetime.fromisoformat(rec.get("synced_at")).timestamp() < after:
+                continue
+            if only_ok and any(st_[1] is False for st_ in rec.get("steps") or []):
+                continue
+            ids.add(rec.get("job_id"))
         except Exception:
             pass
     return ids
@@ -964,21 +1060,74 @@ def login_screen():
             ok = st.form_submit_button("Log in", **FULL)
         if ok:
             who = (who or "").strip()
-            if not hmac.compare_digest(str(app_pw), pw.strip()):
+            admin_pw = secret("app", "admin_password")
+            is_admin = bool(admin_pw) and str(admin_pw) != str(app_pw) and hmac.compare_digest(str(admin_pw), pw.strip())
+            if not (is_admin or hmac.compare_digest(str(app_pw), pw.strip())):
                 st.error("That password isn't right.")
             elif len(who) < 2:
                 st.error("Please enter your name — it goes on the job sheet.")
             else:
-                ss.engineer = {"name": who.title() if who.islower() else who, "email": ""}
+                ss.engineer = {"name": who.title() if who.islower() else who, "email": "", "admin": is_admin}
                 st.rerun()
+        st.caption("Office staff: log in with the office password to send jobs to subcontractors.")
     zoho_setup_gate()
     st.stop()
 
+
+def subbie_stop(title, msg):
+    render_html(f'<div class="pe-login-head"><div class="pe-logo">{ICON_TOOL}</div>'
+                f'<div class="t">{esc(title)}</div><div class="s">{esc(msg)}</div></div>')
+    with st.container(key="card-login"):
+        st.markdown(f"Need help? Call the office on **{esc(BRAND['phone'])}** or email "
+                    f"**{esc(BRAND['support_email'])}**.")
+    st.stop()
+
+
+def subbie_entry(tok):
+    """Someone opened a subcontractor link: show that one job and nothing else."""
+    if ss.get("subbie_token") == tok and "engineer" in ss:
+        return  # already set up in this browser session
+    payload, err = read_subbie_token(tok)
+    if err:
+        subbie_stop("Link not available", err)
+    for k in list(ss.keys()):  # a fresh, locked-down session — nothing from any earlier login
+        del ss[k]
+    if payload["i"] in done_job_ids(after=float(payload.get("t") or 0), only_ok=True):
+        subbie_stop("Job sheet already sent", "This job sheet has been completed and sent to the office. "
+                    "If something needs changing, please contact the office.")
+    try:
+        if payload["m"] == "Demo":
+            day = date.fromisoformat(payload["i"][-10:])
+            job = next(j for j in demo_jobs(day, payload["n"]) if j["id"] == payload["i"])
+        else:
+            if not zoho_client():
+                subbie_stop("Link not available", "The app isn't connected to Zoho at the moment.")
+            with st.spinner("Loading your job…"):
+                job = zoho_client().load_job(payload["m"], payload["i"])
+    except (ZohoError, StopIteration, ValueError) as e:
+        subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
+    if payload.get("s"):
+        job["notes"] = ("Instructions from the office:\n" + payload["s"].strip()
+                        + ("\n\n" + job["notes"] if job.get("notes") else ""))
+    ss.engineer = {"name": payload["n"], "email": "", "subbie": True, "assigned_by": payload.get("b", "")}
+    ss.subbie_token = tok
+    ss.subbie = payload
+    ss["_subbie_job"] = job
+
+
+_tok = st.query_params.get("job")
+if _tok:
+    subbie_entry(_tok)
+elif ss.get("subbie_token"):  # link removed from the address bar: lock the session again
+    for _k in list(ss.keys()):
+        del ss[_k]
 
 if "engineer" not in ss:
     login_screen()
 
 ENG = ss.engineer
+IS_SUBBIE = bool(ENG.get("subbie"))
+IS_ADMIN = bool(ENG.get("admin")) and not IS_SUBBIE
 
 
 # =====================================================================
@@ -1097,6 +1246,71 @@ def open_job(job):
     ss.pop("_draft_hash", None)
     ss.pop("preview_pdf", None)
     ss.screen = "sheet"
+
+
+def subbie_panel(job):
+    """Office only: make a private link so a subcontractor can fill in this one job sheet."""
+    jid = str(job["id"])
+    sent = subbie_assignments().get(jid)
+    label = "Send to a subbie" + (f"  ·  sent to {sent['name']}" if sent else "")
+    with st.expander(label, icon=":material/person_add:"):
+        if not _link_key():
+            st.warning("Add admin_password (or link_secret) under [app] in Secrets to switch subbie links on.")
+            return
+        with st.form(f"subbie_form_{jid}", border=False):
+            name = st.text_input("Subcontractor's name", placeholder="e.g. Dave Jones — goes on the job sheet")
+            days = st.segmented_control("Link works for", list(LINK_DAYS), default="7 days", key=f"sub_days_{jid}")
+            note = st.text_area("Instructions for them (optional)", max_chars=400, height=80,
+                                placeholder="e.g. Key safe code is with reception. Ask for Laura on arrival.")
+            go = st.form_submit_button("Create subbie link", icon=":material/link:", **FULL)
+        if go:
+            name = " ".join((name or "").split())
+            if len(name) < 2:
+                st.error("Enter the subcontractor's name — it goes on the job sheet.")
+            else:
+                now = time.time()
+                exp = now + LINK_DAYS.get(days or "7 days", 7) * 86400
+                tok = make_subbie_token({"m": job["module"], "i": jid, "n": name, "b": ENG["name"],
+                                         "t": int(now), "x": int(exp), "s": (note or "").strip()[:400],
+                                         "k": uuid.uuid4().hex[:6]})
+                base = app_base_url()
+                url = f"{base}/?job={tok}" if base else f"?job={tok}"
+                until = datetime.fromtimestamp(exp, UK).strftime("%a %-d %b, %H:%M")
+                ss.setdefault("sub_links", {})[jid] = {"url": url, "name": name, "until": until}
+                record_assignment(jid, {"name": name, "by": ENG["name"], "at": datetime.now(UK).isoformat(),
+                                        "until": until})
+                if not DEMO and job.get("module") != "Demo":
+                    try:  # leave a note on the customer's Zoho record so the office can see who's going
+                        with st.spinner("Noting it on the Zoho account…"):
+                            full = zoho_client().hydrate(dict(job)) if not job.get("hydrated") else job
+                            rmod, rid = job_record(full)
+                            if rid:
+                                zoho_client().add_note(
+                                    rid, f"Job sent to subcontractor – {name}",
+                                    f"{job.get('title') or 'Job'} was sent to subcontractor {name} by {ENG['name']} "
+                                    f"to complete the job sheet. Their link works until {until}."
+                                    + (f"\n\nInstructions given: {note.strip()}" if (note or '').strip() else ""),
+                                    module=rmod)
+                    except ZohoError:
+                        pass
+        made = ss.get("sub_links", {}).get(jid)
+        if made:
+            st.success(f"Link ready for {made['name']} — works until {made['until']}.")
+            st.caption("Copy the link below (or use the copy icon on the box), or send it straight from here:")
+            st.code(made["url"], language=None, wrap_lines=True)
+            cust = job.get("for_name") or job.get("title") or "the job"
+            when = f" on {fmt_day(job['start'])} at {fmt_time(job['start'])}" if job.get("start") else ""
+            msg = (f"Hi {made['name'].split(' ')[0]}, here's the job sheet for {cust}{when}. "
+                   f"Open this link on site, fill it in and get the customer to sign: {made['url']}")
+            q = urllib.parse.quote
+            c1, c2, c3 = st.columns(3)
+            c1.link_button("Email", f"mailto:?subject={q('Job sheet – ' + cust)}&body={q(msg)}",
+                           icon=":material/mail:", **FULL)
+            c2.link_button("Text", f"sms:?&body={q(msg)}", icon=":material/sms:", **FULL)
+            c3.link_button("WhatsApp", f"https://wa.me/?text={q(msg)}", icon=":material/chat:", **FULL)
+        elif sent:
+            st.caption(f"Already sent to {sent['name']} by {sent.get('by', 'the office')} — link works until "
+                       f"{sent.get('until', '?')}. Creating a new link doesn't cancel the old one.")
 
 
 def jobs_screen():
@@ -1271,6 +1485,8 @@ def jobs_screen():
                          type="primary" if not done else "secondary", icon=":material/assignment:", **FULL):
                 open_job(job)
                 st.rerun()
+            if IS_ADMIN and job.get("module") in ("Events", "Deals", "Appointments__s", "Demo"):
+                subbie_panel(job)
 
     with st.expander("Job not in the diary?", icon=":material/search:"):
         if not DEMO:
@@ -1382,9 +1598,9 @@ def problems():
 def sheet_screen():
     job = ss.job
     linked = is_linked(job)
-    top1, top2 = st.columns([1, 2.4], vertical_alignment="center")
+    top1, top2 = st.columns([1, 2.4] if not IS_SUBBIE else [0.001, 1], vertical_alignment="center")
     with top1:
-        if st.button("My jobs", icon=":material/arrow_back:", **FULL):
+        if not IS_SUBBIE and st.button("My jobs", icon=":material/arrow_back:", **FULL):
             save_draft()
             ss.screen = "jobs"
             st.rerun()
@@ -1400,7 +1616,7 @@ def sheet_screen():
     if job.get("notes"):
         render_html(f'<div class="pe-note"><b>Office notes for this job</b>{esc(job["notes"]).replace(chr(10), "<br>")}</div>')
 
-    if not linked and not DEMO and zoho_client():
+    if not linked and not DEMO and zoho_client() and not IS_SUBBIE:
         with st.expander("Link this job to a Zoho account", icon=":material/link:", expanded=True):
             st.caption("This booking isn't linked to a customer in Zoho. Find the customer (or lead) so the job "
                        "sheet, notes and emails are saved against it.")
@@ -1424,7 +1640,7 @@ def sheet_screen():
                         link_account(a["id"], a.get("module", "Accounts"))
                         st.rerun()
 
-    if not F.get("_quote_loaded"):
+    if not F.get("_quote_loaded") and not IS_SUBBIE:
         with st.expander("Load details from the quote (JSON)", icon=":material/upload_file:"):
             st.caption("Upload the quote saved from the quotation tool — it fills in the handsets, software, "
                        "broadband package and router that were sold. Bank details in the file are ignored.")
@@ -1575,16 +1791,21 @@ def sheet_screen():
         if "Broadband & network" in covered and any(l.get("wifi_pw") or l.get("guest_pw") for l in bb_lines(F)):
             chk("include_pw_customer", "Include Wi-Fi passwords on the customer's copy",
                 help="The office copy and the Zoho copy never show Wi-Fi passwords.")
-        chk("email_office", f"Email the office ({BRAND['office_email'] or 'not set up'})",
-            disabled=not BRAND["office_email"])
-        if F.get("email_customer") or F.get("email_office"):
+        if IS_SUBBIE:
+            F["email_office"], F["save_zoho"], F["mark_complete"] = True, True, True
+            st.caption("The completed job sheet goes straight to the office.")
+        else:
+            chk("email_office", f"Email the office ({BRAND['office_email'] or 'not set up'})",
+                disabled=not BRAND["office_email"])
+        if (F.get("email_customer") or F.get("email_office")) and not IS_SUBBIE:
             st.caption(f"Emails are sent from **{SEND_FROM}** through Zoho.")
             if not linked:
                 st.caption(":orange[This job isn't linked to a Zoho account, so Zoho can't send it"
                            + (" — it will go via the backup email instead.]" if secret("smtp") else ".]"))
-        chk("save_zoho", "Save PDF + notes to the customer's Zoho account", disabled=not linked)
+        if not IS_SUBBIE:
+            chk("save_zoho", "Save PDF + notes to the customer's Zoho account", disabled=not linked)
         appt = job.get("module") not in ("Demo", "Manual") and not DEMO
-        if appt and ZohoClient.can_mark_complete_job(job):
+        if appt and ZohoClient.can_mark_complete_job(job) and not IS_SUBBIE:
             chk("mark_complete", "Mark the Zoho appointment as completed")
 
         issues = problems()
@@ -1630,6 +1851,8 @@ def link_account(account_id, module="Accounts"):
 
 def _pdf_fields():
     d = dict(F)
+    if IS_SUBBIE:
+        d["subbie_by"] = ENG.get("assigned_by", "")
     try:
         d["visit_date_display"] = date.fromisoformat(F["visit_date"]).strftime("%d/%m/%Y")
     except Exception:
@@ -1654,6 +1877,8 @@ def note_text(d):
              f"Engineer: {d.get('engineer')}   Date: {d.get('visit_date_display')}   "
              f"Time on site: {d.get('arrival') or '?'}–{d.get('finish') or '?'}",
              f"Site contact: {d.get('contact_name') or '-'} {d.get('contact_phone') or ''}"]
+    if d.get("subbie_by") is not None:
+        lines.insert(2, f"Completed by SUBCONTRACTOR {d.get('engineer')} (sent to them by {d.get('subbie_by') or 'the office'})")
     if d.get("show_fault"):
         lines += ["", f"Fault reported: {d.get('fault_reported') or '-'}",
                   f"Category: {d.get('fault_category') or '-'}   Cause: {d.get('root_cause') or '-'}",
@@ -1827,6 +2052,8 @@ def office_email(d):
         flags.append("NOT SIGNED BY CUSTOMER")
     if d.get("billable") == "Chargeable":
         flags.append("CHARGEABLE")
+    if d.get("subbie_by") is not None:
+        flags.append("SUBCONTRACTOR")
     body = note_text(d)
     html = ("<div style='font-family:Arial,sans-serif;font-size:13px'>"
             + (f"<p style='color:#b45309;font-weight:bold'>⚑ {' · '.join(flags)}</p>" if flags else "")
@@ -1946,6 +2173,10 @@ def done_screen():
                            icon=":material/download:", **FULL)
         c2.download_button("Office copy", data=r["office_pdf"], file_name=r["fname"].replace(".pdf", "_office.pdf"),
                            mime="application/pdf", icon=":material/download:", **FULL)
+    if IS_SUBBIE:
+        if not failed:
+            st.success("Thanks — that's all done. The office has your job sheet, so you can close this page.")
+        return
     if st.button("Back to my jobs", type="primary", icon=":material/arrow_back:", **FULL):
         ss.screen = "jobs"
         ss.job = None
@@ -1958,23 +2189,30 @@ def done_screen():
 #  TOP BAR + ROUTER + HERO
 # =====================================================================
 with st.container(horizontal=True, vertical_alignment="center", key="topbar"):
+    who_line = esc(ENG["name"]) + (" · Subcontractor" if IS_SUBBIE else (" · Office" if IS_ADMIN else ""))
     render_html(f'<div class="pe-brand"><div class="pe-logo">{ICON_TOOL}</div><div><div class="n">{esc(BRAND["name"])} Job Sheets</div>'
-                f'<div class="u">{esc(ENG["name"])}</div></div></div>')
-    if st.button("Log out", key="logout", icon=":material/logout:"):
+                f'<div class="u">{who_line}</div></div></div>')
+    if not IS_SUBBIE and st.button("Log out", key="logout", icon=":material/logout:"):
         save_draft()
         for k in list(ss.keys()):
             del ss[k]
         st.rerun()
+
+if IS_SUBBIE and ss.get("_subbie_job") is not None:
+    open_job(ss.pop("_subbie_job"))
+    st.rerun()
 
 hero_slot = st.empty()
 flash = ss.pop("flash", None)
 if flash:
     (st.warning if flash[0] == "warn" else st.info)(flash[1])
 
-if ss.screen == "sheet" and ss.job:
-    sheet_screen()
-elif ss.screen == "done" and ss.result:
+if ss.screen == "done" and ss.result:
     done_screen()
+elif ss.screen == "sheet" and ss.job:
+    sheet_screen()
+elif IS_SUBBIE:  # no diary for subcontractors — only the job they were sent
+    subbie_stop("Job sheet", "Please open the link the office sent you.")
 else:
     ss.screen = "jobs"
     jobs_screen()
@@ -2002,6 +2240,9 @@ if screen == "jobs":
 elif screen == "sheet":
     title = f"{esc(F.get('customer_name') or 'New job')} <span>job sheet</span>"
     sub = esc(F.get("visit_type") or "")
+    if IS_SUBBIE:
+        sub = (f"Hi {esc(first)} — fill this in on site, get the customer to sign, then press "
+               f"Complete &amp; sync job. It goes straight to the {esc(BRAND['name'])} office.")
 else:
     bad = ss.result and any(x[1] is False for x in ss.result["steps"])
     title, sub = (("Nearly <span>done</span>", "Some steps need attention — see below.") if bad
