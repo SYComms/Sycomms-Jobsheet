@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 UK = ZoneInfo("Europe/London")
-CODE_VERSION = "2026-10-29.2"  # bump when this file changes
+CODE_VERSION = "2026-11-27.1"  # bump when this file changes
 
 
 class ZohoError(Exception):
@@ -509,6 +509,46 @@ class ZohoClient:
         jobs.sort(key=lambda j: j["start"])
         self._deals_cache = (time.time(), jobs)
         return jobs
+
+    # ------------------------------------------------------------ one job by its Zoho ID
+    def load_job(self, module: str, rid: str) -> dict:
+        """Load a single booking straight from Zoho (used by subcontractor links, which carry
+        only the module + record ID). Returns a fully hydrated job, or raises ZohoError."""
+        rid = str(rid)
+        if module == "Deals":
+            r = self._get_record("Deals", rid)
+            if not r:
+                raise ZohoError("That booking no longer exists in Zoho.")
+            acc = r.get("Account_Name") or {}
+            raw = r.get(self.deal_date_field)
+            start = None
+            if raw:
+                try:
+                    dt = datetime.fromisoformat(raw)
+                    start = (dt.astimezone(UK) if dt.tzinfo else dt.replace(tzinfo=UK)).isoformat()
+                except ValueError:
+                    pass
+            job = {"id": rid, "module": "Deals", "title": r.get("Deal_Name") or _lookup_name(acc) or "Job",
+                   "start": start, "end": None, "status": r.get("Stage") or "",
+                   "for_name": _lookup_name(acc), "account_id": _lookup_id(acc),
+                   "contact_id": _lookup_id(r.get("Contact_Name")), "notes": r.get("Description") or "",
+                   "engineer": {}, "hydrated": False}
+            return self.hydrate(job)
+        if module in ("Events", "Appointments__s"):
+            if not self._get_record(module, rid):
+                raise ZohoError("That booking no longer exists in Zoho.")
+            job = {"id": rid, "module": module, "title": "Job", "start": None, "end": None,
+                   "status": "", "engineer": {}, "hydrated": False}
+            return self.hydrate(job)
+        if module == "Leads":
+            d = self.lead_details(rid)
+            return {"id": f"lead-{rid}", "module": "Manual", "title": "Site visit", "start": None, "end": None,
+                    "status": "", "hydrated": True, **d}
+        if module == "Accounts":
+            d = self.account_details(rid)
+            return {"id": f"acc-{rid}", "module": "Manual", "title": "Site visit", "start": None, "end": None,
+                    "status": "", "hydrated": True, **d}
+        raise ZohoError(f"Unknown booking type: {module}")
 
     # ------------------------------------------------------------ full job
     def hydrate(self, job: dict) -> dict:
