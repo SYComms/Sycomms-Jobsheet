@@ -28,6 +28,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import requests
 import streamlit as st
 from PIL import Image, ImageOps
@@ -46,7 +47,8 @@ UK = ZoneInfo("Europe/London")
 DATA = Path(__file__).parent / "data"
 DRAFTS = DATA / "drafts"
 HISTORY = DATA / "jobsheets"
-for _d in (DRAFTS, HISTORY):
+BUILDS = DATA / "builds"
+for _d in (DRAFTS, HISTORY, BUILDS):
     _d.mkdir(parents=True, exist_ok=True)
 
 st.set_page_config(page_title="SY Comms Job Sheets", page_icon="🛠️", layout="centered")
@@ -90,6 +92,15 @@ ROOT_CAUSES = ["Configuration / routing", "Handset hardware", "Router / network 
                "User training", "No fault found", "Other"]
 FAULT_OUTCOMES = ["Resolved", "Temporary fix", "Return visit needed", "Escalated to carrier / provider"]
 BILLING = ["Covered under contract", "Chargeable", "Office to confirm"]
+# ---- two-stage installs: stage 1 remote build, stage 2 install & handover
+BUILD_CHECKS = ["Users & extensions created", "Handsets provisioned (MACs added)", "Call routing / hunt groups set up",
+                "IVR / opening hours set up", "Voicemail to email tested", "Call recording / Call Scope set up",
+                "Mobile softphone accounts created", "Router pre-configured", "Test calls made",
+                "Number porting submitted"]
+PORTING = ["No porting", "Port submitted", "Port date confirmed", "Ported"]
+TRAINING = ["Answering & transferring calls", "Voicemail", "Hunt groups / call groups", "Opening hours / night mode",
+            "Mobile app / Wave softphone installed", "Call recording portal login", "Call Scope"]
+EXT_COLS = ["Name", "Extension", "DDI", "Handset", "MAC"]
 UNAVAILABLE_REASONS = ["Customer not on site", "Customer declined to sign", "Signed on paper", "Other"]
 
 # =====================================================================
@@ -117,6 +128,7 @@ BRAND = {
 SEND_FROM = secret("email", "send_from", "support@sycomms.co.uk")  # every job sheet email goes from here
 DEMO = bool(secret("app", "demo_mode", False)) or secret("zoho") is None
 ASSIGN_FILE = DATA / "subbie_links.json"
+BUILD_FIELD = secret("zoho", "build_completed_field", "Build_Completed")  # Account date field stamped by "Complete build"
 LINK_DAYS = {"1 day": 1, "3 days": 3, "7 days": 7, "14 days": 14}
 
 
@@ -589,6 +601,11 @@ def wkey(n):
     return f"w_{ss.nonce}_{n}"
 
 
+def building():
+    """True on a stage-1 (remote build) sheet."""
+    return (ss.get("job") or {}).get("kind") == "build"
+
+
 def txt(n, label, placeholder="", **kw):
     F[n] = st.text_input(label, value=F.get(n) or "", key=wkey(n), placeholder=placeholder, **kw)
     return F[n]
@@ -906,16 +923,23 @@ def broadband_line(i, count, n):
         if F.get("bb_type" + sx) == "Other":
             txt("bb_type_other" + sx, "Other broadband type")
         pick("provider" + sx, "Provider", PROVIDERS)
-        st.caption("Expected speeds fill in from the package — run a speed test and enter what you measured.")
-        c1, c2, c3, c4 = st.columns(4)
-        with c1:
-            num("exp_down" + sx, "Expected ↓ Mbps")
-        with c2:
-            num("exp_up" + sx, "Expected ↑ Mbps")
-        with c3:
-            num("meas_down" + sx, "Measured ↓ Mbps")
-        with c4:
-            num("meas_up" + sx, "Measured ↑ Mbps")
+        if building():
+            c1, c2 = st.columns(2)
+            with c1:
+                num("exp_down" + sx, "Expected ↓ Mbps")
+            with c2:
+                num("exp_up" + sx, "Expected ↑ Mbps")
+        else:
+            st.caption("Expected speeds fill in from the package — run a speed test and enter what you measured.")
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                num("exp_down" + sx, "Expected ↓ Mbps")
+            with c2:
+                num("exp_up" + sx, "Expected ↑ Mbps")
+            with c3:
+                num("meas_down" + sx, "Measured ↓ Mbps")
+            with c4:
+                num("meas_up" + sx, "Measured ↑ Mbps")
         ed, md = F.get("exp_down" + sx), F.get("meas_down" + sx)
         if ed and md:
             pct = round(100 * md / ed)
@@ -943,12 +967,15 @@ def broadband_line(i, count, n):
                 txt("guest_ssid" + sx, "Guest SSID")
             with c2:
                 txt("guest_pw" + sx, "Guest password", type="password")
-        multi("network_checks" + sx, "Network checks", NETWORK_CHECKS)
-        c1, c2 = st.columns(2)
-        with c1:
-            one("coverage_checked" + sx, "Wi-Fi coverage / signal checked", ["Yes", "No"])
-        with c2:
-            one("pw_handover" + sx, "Password handed over securely", ["Yes", "No"])
+        if building():
+            st.caption("Wi-Fi details are saved with the build so the installer has them on site.")
+        else:
+            multi("network_checks" + sx, "Network checks", NETWORK_CHECKS)
+            c1, c2 = st.columns(2)
+            with c1:
+                one("coverage_checked" + sx, "Wi-Fi coverage / signal checked", ["Yes", "No"])
+            with c2:
+                one("pw_handover" + sx, "Password handed over securely", ["Yes", "No"])
         if i > 0 and i == count - 1:
             if st.button(f"Remove line {i + 1}", icon=":material/delete:", key=wkey(f"bb_remove_{i}")):
                 for k in BB_KEYS:
@@ -1235,10 +1262,20 @@ def open_job(job):
         "cust_sign_name": job.get("contact_name", ""),
         "email_customer": True, "email_office": True, "save_zoho": True, "mark_complete": True,
     }
+    if vt == "New installation" and "build" not in job:
+        b = fetch_build(job)
+        job["build"] = b  # None = looked, nothing built yet
+        if b:
+            apply_build(fresh, b)
+    _start_sheet(job, fresh)
+
+
+def _start_sheet(job, fresh, restored_msg="Picked up where you left off — your unfinished sheet was restored."):
     draft = load_draft(job)
     if draft:
         fresh.update(draft)
-        ss["flash"] = ("info", "Picked up where you left off — your unfinished sheet was restored.")
+        ss["flash"] = ("info", restored_msg)
+    fresh["_ext_seed"] = [dict(r) for r in (fresh.get("extensions") or [])]
     ss.F = fresh
     ss.job = job
     ss.nonce = uuid.uuid4().hex[:6]
@@ -1246,6 +1283,79 @@ def open_job(job):
     ss.pop("_draft_hash", None)
     ss.pop("preview_pdf", None)
     ss.screen = "sheet"
+
+
+# ---------------------------------------------------------------- stage 1 / stage 2 builds
+_BUILD_SKIP = {"customer_name", "account_number", "job_no", "address", "postcode", "contact_name", "contact_phone",
+               "contact_email", "visit_date", "engineer", "visit_type", "work_done", "build_checks", "build_ready",
+               "porting", "port_date", "handsets_provisioned", "cust_sign_name"}
+
+
+def build_payload():
+    """What 'Complete build' saves to the customer's account (Wi-Fi passwords included, for the installer)."""
+    keep = {k: v for k, v in F.items()
+            if not k.startswith(("_", "sig_", "meas_")) and k not in
+            ("email_customer", "email_office", "save_zoho", "mark_complete", "include_pw_customer",
+             "cust_unavailable", "unavailable_reason", "show_fault")}
+    return {"_meta": {"type": "sycomms-build", "version": 1, "ref": F.get("job_no"),
+                      "built_by": ENG["name"], "built_at": datetime.now(UK).isoformat(timespec="minutes"),
+                      "customer": F.get("customer_name")},
+            "F": keep}
+
+
+def fetch_build(job):
+    """Latest stage-1 build saved on this customer (Zoho attachment, or the local copy in demo mode)."""
+    try:
+        if DEMO or job.get("module") == "Demo":
+            p = BUILDS / f"{_safe(job.get('account_id') or '')}.json"
+            return json.loads(p.read_text()) if job.get("account_id") and p.exists() else None
+        rmod, rid = job_record(job)
+        if not rid or not zoho_client():
+            return None
+        with st.spinner("Checking for a completed build…"):
+            return zoho_client().latest_build(rid, rmod)
+    except Exception:
+        return None
+
+
+def apply_build(fresh, b):
+    """Pre-fill an install sheet from the build (customer details from Zoho win; blanks get filled)."""
+    bf = (b or {}).get("F") or {}
+    for k, v in bf.items():
+        if k in _BUILD_SKIP:
+            if k in ("address", "postcode", "contact_name", "contact_phone", "contact_email") and v and not fresh.get(k):
+                fresh[k] = v
+            continue
+        if v not in (None, "", [], 0):
+            fresh[k] = v
+    if bf.get("covered"):
+        fresh["covered"] = bf["covered"]
+
+
+def open_build(details: dict, title="System build"):
+    """Stage 1: open a remote build sheet for one customer."""
+    rid = details.get("record_id") or details.get("account_id") or uuid.uuid4().hex[:8]
+    job = {"id": f"build-{rid}", "module": details.pop("_module", "Manual"), "kind": "build", "title": title,
+           "start": None, "end": None, "status": "", "hydrated": True, **details}
+    fresh = {
+        "customer_name": job.get("account_name") or "",
+        "account_number": job.get("account_number", ""),
+        "job_no": f"BLD-{datetime.now(UK):%y%m%d}-{uuid.uuid4().hex[:4].upper()}",
+        "address": job.get("address") or "", "postcode": job.get("postcode", ""),
+        "contact_name": job.get("contact_name", ""), "contact_phone": job.get("contact_phone", ""),
+        "contact_email": job.get("contact_email", ""),
+        "visit_date": date.today().isoformat(), "engineer": ENG["name"],
+        "visit_type": "New installation", "covered": list(COVER_OPTIONS),
+    }
+    prev = details.get("_prev_build") or fetch_build(job)
+    job.pop("_prev_build", None)
+    if prev:  # re-opening a customer that was built before: start from that build
+        bf = prev.get("F") or {}
+        fresh.update({k: v for k, v in bf.items() if k not in ("job_no", "visit_date", "engineer")})
+        fresh["job_no"] = bf.get("job_no") or fresh["job_no"]
+        ss["flash"] = ("info", f"This customer already has a build ({bf.get('job_no') or 'earlier'}) — "
+                               "it's loaded so you can update it. Completing it again saves a new version.")
+    _start_sheet(job, fresh, "Picked up where you left off — your unfinished build was restored.")
 
 
 def subbie_panel(job):
@@ -1314,6 +1424,11 @@ def subbie_panel(job):
 
 
 def jobs_screen():
+    mode = st.segmented_control("Mode", ["Installs & visits", "Builds"], default=ss.get("home_mode", "Installs & visits"),
+                                key="home_mode_t", required=True, label_visibility="collapsed")
+    ss.home_mode = mode
+    if mode == "Builds":
+        return builds_screen()
     client = None if DEMO else zoho_client()
     deals_mode = bool(client and client.is_deals)
     c1, c2, c3 = st.columns([1.3, 1, 0.8], vertical_alignment="bottom")
@@ -1600,17 +1715,19 @@ def sheet_screen():
     linked = is_linked(job)
     top1, top2 = st.columns([1, 2.4] if not IS_SUBBIE else [0.001, 1], vertical_alignment="center")
     with top1:
-        if not IS_SUBBIE and st.button("My jobs", icon=":material/arrow_back:", **FULL):
+        if not IS_SUBBIE and st.button("Builds" if building() else "My jobs", icon=":material/arrow_back:", **FULL):
             save_draft()
             ss.screen = "jobs"
             st.rerun()
     with top2:
-        chips = ""
+        chips = chip("Stage 1 · Remote build", "accent") if building() else ""
         if job.get("start"):
             chips += chip(f"{fmt_time(job['start'])}–{fmt_time(job.get('end'))}", "accent")
         if F.get("account_number"):
             chips += chip(f"Acc {F['account_number']}")
         chips += chip("Linked to Zoho", "good") if linked else chip("Not linked to a Zoho account" if not DEMO else "Demo job", "warn")
+        if not building() and job.get("build"):
+            chips += chip("Build loaded", "good")
         render_html(f"<div style='padding-top:6px'>{chips}</div>")
 
     if job.get("notes"):
@@ -1656,12 +1773,13 @@ def sheet_screen():
 
     # ---------------- 01 customer
     with st.container(key="card-s1"):
-        section_header("01", "Customer & visit details", "Pulled from Zoho — correct anything that's changed")
+        section_header("01", "Customer & build details" if building() else "Customer & visit details",
+                       "Pulled from Zoho — correct anything that's changed")
         c1, c2 = st.columns([2, 1])
         with c1:
             txt("customer_name", "Customer / business name")
         with c2:
-            txt("job_no", "Job / order no.")
+            txt("job_no", "Build ref" if building() else "Job / order no.")
         c1, c2 = st.columns([2, 1])
         with c1:
             txt("address", "Installation address")
@@ -1676,19 +1794,26 @@ def sheet_screen():
         with c1:
             txt("contact_email", "Email address", placeholder="Customer copy is sent here")
         with c2:
-            vd = st.date_input("Visit date", value=date.fromisoformat(F["visit_date"]), format="DD/MM/YYYY",
-                               key=wkey("visit_date"))
+            vd = st.date_input("Build date" if building() else "Visit date", value=date.fromisoformat(F["visit_date"]),
+                               format="DD/MM/YYYY", key=wkey("visit_date"))
             F["visit_date"] = vd.isoformat()
-        c1, c2 = st.columns(2)
-        with c1:
-            tm("arrival", "Arrival time")
-        with c2:
-            tm("finish", "Finish time")
-        with st.container(horizontal=True, gap="small"):
-            st.button("Arrived now", key="arr_now", on_click=set_now, args=("arrival",),
-                      icon=":material/login:", width="stretch")
-            st.button("Finished now", key="fin_now", on_click=set_now, args=("finish",),
-                      icon=":material/logout:", width="stretch")
+        if building():
+            multi("covered", "What's being built?", COVER_OPTIONS)
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                tm("arrival", "Arrival time")
+            with c2:
+                tm("finish", "Finish time")
+            with st.container(horizontal=True, gap="small"):
+                st.button("Arrived now", key="arr_now", on_click=set_now, args=("arrival",),
+                          icon=":material/login:", width="stretch")
+                st.button("Finished now", key="fin_now", on_click=set_now, args=("finish",),
+                          icon=":material/logout:", width="stretch")
+    if building():
+        return build_sheet_rest()
+    if job.get("build"):
+        built_panel(job["build"])
 
     # ---------------- 02 work
     with st.container(key="card-s2"):
@@ -1713,35 +1838,7 @@ def sheet_screen():
     n = 3
     # ---------------- 03 phones
     if "Phone system" in covered:
-        with st.container(key="card-s3"):
-            section_header(f"{n:02d}", "Phone system & handsets")
-            one("platform", "Phone system / platform", PLATFORMS)
-            one("handset_models", "Handset make / model", HANDSET_MAKES)
-            if F.get("handset_models") == "Other":
-                txt("handset_make_other", "Other make / model", placeholder="e.g. Poly VVX 350")
-            c1, c2 = st.columns(2)
-            with c1:
-                num("handsets_required", "Handsets required")
-            with c2:
-                num("handsets_installed", "Handsets installed")
-            req, inst = F.get("handsets_required") or 0, F.get("handsets_installed") or 0
-            if req and inst and inst < req:  # only once an installed figure has been entered
-                st.caption(f":orange[{req - inst} fewer handset{'s' if req - inst != 1 else ''} installed than required — "
-                           "add the reason under Outstanding items.]")
-            multi("handset_types", "Handset type(s)", HANDSET_TYPES)
-            txt("handset_other", "Other handset type", placeholder="Optional")
-            one("software_included", "Software included?", ["Yes", "No"])
-            if F.get("software_included") == "Yes":
-                software_picker()
-            c1, c2 = st.columns(2)
-            with c1:
-                num("users_number", "Number of users")
-            with c2:
-                num("users_configured", "Users configured")
-            txt("ddi_range", "Extensions / DDI range", placeholder="e.g. 201–206 / 01743 123450–59")
-            multi("features", "Features configured", FEATURES)
-            txt("features_other", "Other features", placeholder="Optional")
-            area("serials", "Equipment serials / MAC addresses", placeholder="One per line (optional)", height=80)
+        phones_card(n)
         n += 1
 
     # ---------------- 04 broadband (one card per line / site)
@@ -1759,6 +1856,8 @@ def sheet_screen():
         section_header(f"{n:02d}", "Testing, handover & sign-off")
         if "Phone system" in covered:
             multi("calls_tested", "Phone calls tested", CALL_TESTS)
+            if F.get("visit_type") == "New installation":
+                multi("training", "Training given", TRAINING)
         c1, c2 = st.columns(2)
         if "Broadband & network" in covered:
             with c1:
@@ -1826,6 +1925,447 @@ def sheet_screen():
     save_draft()
 
 
+def extensions_editor():
+    """Who's on which extension / DDI / handset — filled in at the build, checked at the install."""
+    if "_ext_seed" not in F:
+        F["_ext_seed"] = [dict(r) for r in (F.get("extensions") or [])]
+    seed = F["_ext_seed"] or [{c: "" for c in EXT_COLS}]
+    st.markdown("**Extension list**")
+    st.caption("One row per user. Tap a cell to edit; use the + at the bottom to add rows.")
+    df = pd.DataFrame(seed, columns=EXT_COLS).fillna("").astype(str)
+    out = st.data_editor(
+        df, key=wkey(f"ext_{F.get('_ext_v', 0)}"), num_rows="dynamic", hide_index=True, width="stretch",
+        column_config={c: st.column_config.TextColumn(c) for c in EXT_COLS})
+    F["extensions"] = [{c: str(r.get(c) or "").strip() for c in EXT_COLS} for r in out.to_dict("records")
+                       if any(str(r.get(c) or "").strip() for c in EXT_COLS)]
+    users = int(F.get("users_number") or 0)
+    if building() and users and len(F["extensions"]) < users:
+        if st.button(f"Add rows for all {users} users", icon=":material/playlist_add:", key=wkey("ext_fill")):
+            rows = list(F["extensions"])
+            start = 201
+            used = {r.get("Extension") for r in rows}
+            while len(rows) < users:
+                while str(start) in used:
+                    start += 1
+                rows.append({"Name": "", "Extension": str(start), "DDI": "", "Handset": "", "MAC": ""})
+                used.add(str(start))
+            F["extensions"] = F["_ext_seed"] = rows
+            F["_ext_v"] = int(F.get("_ext_v", 0)) + 1
+            st.rerun()
+
+
+def phones_card(n):
+    with st.container(key="card-s3"):
+        section_header(f"{n:02d}", "Phone system & handsets")
+        one("platform", "Phone system / platform", PLATFORMS)
+        one("handset_models", "Handset make / model", HANDSET_MAKES)
+        if F.get("handset_models") == "Other":
+            txt("handset_make_other", "Other make / model", placeholder="e.g. Poly VVX 350")
+        c1, c2 = st.columns(2)
+        with c1:
+            num("handsets_required", "Handsets to install" if building() else "Handsets required")
+        with c2:
+            if building():
+                num("handsets_provisioned", "Handsets provisioned")
+            else:
+                num("handsets_installed", "Handsets installed")
+        req, inst = F.get("handsets_required") or 0, F.get("handsets_installed") or 0
+        if building():
+            inst = 0
+        if req and inst and inst < req:  # only once an installed figure has been entered
+            st.caption(f":orange[{req - inst} fewer handset{'s' if req - inst != 1 else ''} installed than required — "
+                       "add the reason under Outstanding items.]")
+        multi("handset_types", "Handset type(s)", HANDSET_TYPES)
+        txt("handset_other", "Other handset type", placeholder="Optional")
+        one("software_included", "Software included?", ["Yes", "No"])
+        if F.get("software_included") == "Yes":
+            software_picker()
+        c1, c2 = st.columns(2)
+        with c1:
+            num("users_number", "Number of users")
+        with c2:
+            num("users_configured", "Users configured")
+        txt("ddi_range", "Extensions / DDI range", placeholder="e.g. 201–206 / 01743 123450–59")
+        multi("features", "Features configured", FEATURES)
+        txt("features_other", "Other features", placeholder="Optional")
+        if building():
+            c1, c2 = st.columns([1.3, 1])
+            with c1:
+                one("porting", "Number porting", PORTING)
+            with c2:
+                if F.get("porting") in ("Port date confirmed", "Ported"):
+                    pd_cur = F.get("port_date")
+                    v = st.date_input("Port date", value=date.fromisoformat(pd_cur) if pd_cur else None,
+                                      format="DD/MM/YYYY", key=wkey("port_date"))
+                    F["port_date"] = v.isoformat() if v else ""
+        extensions_editor()
+        area("serials", "Other equipment serials / MAC addresses", placeholder="One per line (optional)", height=80)
+
+
+# =====================================================================
+#  STAGE 1 — REMOTE BUILD SHEET
+# =====================================================================
+def build_problems():
+    p = []
+    if not (F.get("customer_name") or "").strip():
+        p.append("Customer / business name")
+    if not F.get("covered"):
+        p.append("What's being built")
+    if not DEMO and not is_linked(ss.job):
+        p.append("Link to a Zoho customer")
+    return p
+
+
+def build_sheet_rest():
+    covered = F.get("covered") or []
+    n = 2
+    if "Phone system" in covered:
+        phones_card(n)
+        n += 1
+    if "Broadband & network" in covered:
+        count = max(1, int(F.get("bb_count") or 1))
+        for i in range(count):
+            broadband_line(i, count, n)
+        if st.button("Add another broadband line", icon=":material/add:", key=wkey("bb_add"), **FULL):
+            F["bb_count"] = count + 1
+            st.rerun()
+        n += 1
+
+    with st.container(key="card-s5"):
+        section_header(f"{n:02d}", "Build checklist & notes for the installer")
+        multi("build_checks", "Done in the build", BUILD_CHECKS)
+        area("work_done", "Build notes / anything the installer needs to know",
+             placeholder="e.g. Reception DECT base goes in the comms cupboard; port due 12th; "
+                         "customer wants hunt group 1 to ring 3 phones first", save=True)
+        one("build_ready", "Ready for the install?", ["Yes", "Not yet"])
+        if F.get("build_ready") == "Not yet":
+            st.caption(":orange[You can still complete the build to save it — the install sheet will show it's not ready.]")
+
+    with st.container(key="card-s6"):
+        section_header(f"{n + 1:02d}", "Complete build", "Saved to the customer's Zoho account for the installer")
+        linked = is_linked(ss.job)
+        rmod, _rid = job_record(ss.job)
+        st.markdown(
+            "When you press **Complete build**:\n"
+            "- the build (kit, extension list, broadband and Wi-Fi details) is saved to the customer's Zoho account\n"
+            "- an internal *System Build Sheet* PDF and a note are added to the account (no passwords in the note or PDF)\n"
+            + (f"- **{BUILD_FIELD.replace('_', ' ')}** is stamped with today's date on the account, ready for a Zoho workflow\n"
+               if rmod == "Accounts" else "")
+            + "- whoever opens the install job for this customer — engineer or subbie — gets it all filled in")
+        if not linked and not DEMO:
+            st.caption(":orange[Link this build to the Zoho customer first (top of the page).]")
+        issues = build_problems()
+        if issues:
+            render_html("<div style='margin:6px 0 4px;color:var(--muted);font-size:.8rem'>Still needed:</div>"
+                        + "".join(chip(i, "warn") for i in issues))
+        c1, c2 = st.columns([1, 1.6])
+        with c1:
+            st.download_button("Preview build sheet", data=lambda: build_pdf(_pdf_fields(), BRAND, "build"),
+                               file_name=f"{F.get('job_no')}-build-preview.pdf", mime="application/pdf",
+                               icon=":material/visibility:", on_click="ignore", **FULL)
+        with c2:
+            if st.button("Complete build", type="primary", icon=":material/task_alt:", disabled=bool(issues), **FULL):
+                do_build()
+                st.rerun()
+    save_draft()
+
+
+def built_panel(b):
+    """Stage 2: read-only summary of what was built, for the installer on site."""
+    meta, bf = b.get("_meta") or {}, b.get("F") or {}
+    when = ""
+    try:
+        when = datetime.fromisoformat(meta.get("built_at")).strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        pass
+    with st.container(key="card-built"):
+        section_header("✓", "What's been built",
+                       f"Built by {meta.get('built_by') or '—'}{' · ' + when if when else ''} · {bf.get('job_no') or ''}")
+        st.caption("The sheet below is already filled in from the build — check it on site and update anything that's changed.")
+        facts = []
+        cov = bf.get("covered") or []
+        if "Phone system" in cov:
+            hm = bf.get("handset_models") or "—"
+            facts.append(f"**Phones:** {bf.get('platform') or '—'} · {bf.get('handsets_required') or 0} × {hm} handsets"
+                         + (f" · {bf.get('handsets_provisioned')} provisioned" if bf.get("handsets_provisioned") else ""))
+            if bf.get("software_name"):
+                facts.append(f"**Software:** {bf['software_name']}")
+            if bf.get("porting"):
+                pdt = ""
+                if bf.get("port_date"):
+                    try:
+                        pdt = " — " + date.fromisoformat(bf["port_date"]).strftime("%d/%m/%Y")
+                    except ValueError:
+                        pdt = " — " + bf["port_date"]
+                facts.append(f"**Number porting:** {bf['porting']}{pdt}")
+        if bf.get("build_checks"):
+            facts.append("**Done in the build:** " + ", ".join(bf["build_checks"]))
+        if bf.get("build_ready") == "Not yet":
+            facts.append(":orange[**The build was marked as not ready for install** — check the notes / with the office.]")
+        st.markdown("  \n".join(facts) or "—")
+        if (bf.get("work_done") or "").strip():
+            render_html(f'<div class="pe-note"><b>Notes from the build</b>{esc(bf["work_done"]).replace(chr(10), "<br>")}</div>')
+        if bf.get("extensions"):
+            with st.expander(f"Extension list ({len(bf['extensions'])})", icon=":material/dialpad:"):
+                st.dataframe(pd.DataFrame(bf["extensions"], columns=EXT_COLS), hide_index=True, width="stretch")
+        lines = []
+        for i in range(max(1, int(bf.get("bb_count") or 1))):
+            sx = bb_sx(i)
+            if bf.get("ssid" + sx) or bf.get("wifi_pw" + sx) or bf.get("router" + sx):
+                lines.append((i, sx))
+        if "Broadband & network" in cov and lines:
+            with st.expander("Router & Wi-Fi details", icon=":material/wifi:"):
+                for i, sx in lines:
+                    head = f"Line {i + 1}" + (f" — {bf.get('bb_site' + sx)}" if bf.get("bb_site" + sx) else "")
+                    if len(lines) > 1:
+                        st.markdown(f"**{esc(head)}**")
+                    st.markdown(f"Router: {bf.get('router' + sx) or '—'}  ·  Serial: {bf.get('router_serial' + sx) or '—'}  \n"
+                                f"Package: {bf.get('package' + sx) or '—'}")
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.caption("Wi-Fi name (SSID)")
+                        st.code(bf.get("ssid" + sx) or "—", language=None)
+                    with c2:
+                        st.caption("Wi-Fi password")
+                        st.code(bf.get("wifi_pw" + sx) or "—", language=None)
+                    if bf.get("guest_wifi" + sx) == "Yes":
+                        c1, c2 = st.columns(2)
+                        with c1:
+                            st.caption("Guest SSID")
+                            st.code(bf.get("guest_ssid" + sx) or "—", language=None)
+                        with c2:
+                            st.caption("Guest password")
+                            st.code(bf.get("guest_pw" + sx) or "—", language=None)
+
+
+def build_note_text(d):
+    lines = [f"System build {d.get('job_no')} — completed by {d.get('engineer')} on {d.get('visit_date_display')}",
+             "Stage 1 (remote build). Ready for install: " + (d.get("build_ready") or "not stated")]
+    cov = d.get("covered") or []
+    if "Phone system" in cov:
+        lines += ["", f"Phones: {d.get('platform') or '-'} | {d.get('handsets_required') or 0} x {d.get('handset_models') or '-'} "
+                      f"handsets ({d.get('handsets_provisioned') or 0} provisioned) | users {d.get('users_configured') or 0}/"
+                      f"{d.get('users_number') or 0} | DDI {d.get('ddi_range') or '-'}"]
+        if d.get("software_name"):
+            lines.append(f"Software: {d['software_name']}")
+        if d.get("features"):
+            lines.append("Features: " + ", ".join(d["features"]))
+        if d.get("porting"):
+            lines.append(f"Number porting: {d['porting']}" + (f" ({d['port_date']})" if d.get("port_date") else ""))
+        exts = d.get("extensions") or []
+        if exts:
+            lines += ["", f"Extensions ({len(exts)}):"]
+            lines += [" | ".join(x for x in [e.get("Extension"), e.get("Name"), e.get("DDI"), e.get("Handset")] if x)
+                      for e in exts]
+    if "Broadband & network" in cov:
+        for b in d.get("bb_lines") or []:
+            lines += [f"Broadband line {b.get('line_no')}{' (' + b['bb_site'] + ')' if b.get('bb_site') else ''}: "
+                      f"{b.get('package') or b.get('bb_type') or '-'} | router {b.get('router') or '-'} SN {b.get('router_serial') or '-'} | "
+                      f"SSID {b.get('ssid') or '-'} (password in the build file for the installer, not stored here)"]
+    if d.get("build_checks"):
+        lines += ["", "Done in the build: " + ", ".join(d["build_checks"])]
+    lines += ["", "Notes for the installer:", d.get("work_done") or "-"]
+    return "\n".join(lines)
+
+
+def do_build():
+    d = _pdf_fields()
+    job = ss.job
+    rmod, rid = job_record(job)
+    steps = []
+    ref = d.get("job_no") or f"BLD-{uuid.uuid4().hex[:6].upper()}"
+    safe_cust = _safe(d.get("customer_name") or "customer")[:40]
+    with st.status("Completing build…", expanded=True) as status:
+        st.write("Building the build sheet…")
+        pdf = build_pdf(d, BRAND, "build")
+        payload = build_payload()
+        blob = json.dumps(payload, indent=1, default=str).encode()
+        json_name = f"SYC-BUILD-{_safe(ref)}.json"
+        pdf_name = f"{ref}_{safe_cust}_build-sheet.pdf"
+        today = datetime.now(UK).date().isoformat()
+
+        if DEMO or job.get("module") == "Demo":
+            steps.append(("Saved to Zoho", None, "Demo mode — saved in the app only"))
+        elif not rid:
+            steps.append(("Saved to Zoho", False, "Not linked to a Zoho customer"))
+        else:
+            z = zoho_client()
+            st.write("Saving the build to Zoho…")
+            try:
+                z.attach_file(rid, json_name, blob, "application/json", module=rmod)
+                z.attach_file(rid, pdf_name, pdf, module=rmod)
+                z.add_note(rid, f"System build {ref} – {d.get('engineer')}", build_note_text(d), module=rmod)
+                steps.append(("Saved to Zoho", True, f"Build file, build sheet PDF and note added to {d.get('customer_name')}"))
+            except ZohoError as e:
+                steps.append(("Saved to Zoho", False, str(e)))
+            if rmod == "Accounts":
+                label = f"{BUILD_FIELD.replace('_', ' ')} stamped"
+                try:
+                    z.update_record("Accounts", rid, {BUILD_FIELD: today})
+                    try:  # Zoho can quietly ignore a field that doesn't exist — check it really landed
+                        got = str(z._req("GET", f"Accounts/{rid}", params={"fields": BUILD_FIELD})
+                                  .get("data", [{}])[0].get(BUILD_FIELD) or "")
+                    except ZohoError as e2:
+                        got = ""
+                        if BUILD_FIELD not in str(e2) and "INVALID" not in str(e2):
+                            got = today  # couldn't check; assume the update worked
+                    if not got.startswith(today):
+                        raise ZohoError(f"INVALID_DATA: {BUILD_FIELD} not found on Accounts")
+                    steps.append((label, True, f"Set to {date.today():%d/%m/%Y} on the account"))
+                except ZohoError as e:
+                    msg = str(e)
+                    if "INVALID_DATA" in msg or BUILD_FIELD in msg or "not found" in msg.lower():
+                        steps.append((label, None, f"Skipped — add a Date field called '{BUILD_FIELD.replace('_', ' ')}' "
+                                                   f"(API name {BUILD_FIELD}) to Accounts in Zoho and it'll be stamped "
+                                                   "automatically from the next build."))
+                    else:
+                        steps.append((label, False, msg))
+            else:
+                steps.append(("Build Completed stamped", None, "Skipped — this customer is still a Lead in Zoho"))
+
+        # local copy (always — demo mode reads it back for the install)
+        try:
+            key = rid or job.get("account_id") or job["id"]
+            (BUILDS / f"{_safe(key)}.json").write_bytes(blob)
+            (HISTORY / f"{_safe(ref)}.json").write_text(json.dumps({
+                "ref": ref, "job_id": job["id"], "kind": "build", "customer": d.get("customer_name"),
+                "account_id": rid, "record_module": rmod, "engineer": ENG["name"], "visit_type": "System build",
+                "visit_date": F.get("visit_date"), "synced_at": datetime.now(UK).isoformat(), "steps": steps}, default=str))
+            (HISTORY / f"{_safe(ref)}-customer.pdf").write_bytes(pdf)
+            draft_path(job).unlink(missing_ok=True)
+        except OSError:
+            pass
+        failed = any(x[1] is False for x in steps)
+        status.update(label="Finished with some problems" if failed else "Build complete",
+                      state="error" if failed else "complete")
+    ss.result = {"kind": "build", "ref": ref, "steps": steps, "build_pdf": pdf, "fname": pdf_name,
+                 "customer": d.get("customer_name")}
+    ss.screen = "done"
+
+
+# =====================================================================
+#  BUILDS TAB (office / internal engineers)
+# =====================================================================
+@st.cache_data(ttl=120, show_spinner=False)
+def _recent_builds(_client, field, conn=""):
+    return _client.recent_builds(field)
+
+
+def _customer_details(a):
+    try:
+        return (zoho_client().lead_details(a["id"]) if a.get("module") == "Leads"
+                else zoho_client().account_details(a["id"]))
+    except ZohoError as e:
+        ss["flash"] = ("warn", str(e))
+        d = ({"record_module": "Leads", "record_id": a["id"]} if a.get("module") == "Leads"
+             else {"record_module": "Accounts", "record_id": a["id"], "account_id": a["id"]})
+        d["account_name"] = a["name"]
+        return d
+
+
+def builds_screen():
+    with st.container(key="card-builds"):
+        section_header("1", "Start a build", "Stage 1 — build the system remotely before the install is booked")
+        if DEMO:
+            st.caption("Demo mode — pick a demo customer.")
+            for j in demo_jobs(date.today(), ENG["name"]):
+                if st.button(f"{j['account_name']}  ·  {j['account_number']}", key=f"bd_{j['account_id']}", **FULL):
+                    open_build({k: j[k] for k in ("account_id", "account_name", "account_number", "address", "postcode",
+                                                  "contact_name", "contact_phone", "contact_email")} | {"_module": "Demo"})
+                    st.rerun()
+        else:
+            term = st.text_input("Search Zoho customers and leads", placeholder="Company name…", key="build_search")
+            if term and len(term.strip()) >= 2:
+                try:
+                    found = zoho_client().search_accounts(term)
+                except ZohoError as e:
+                    found = []
+                    st.error(str(e))
+                if not found:
+                    st.caption("Nothing found — try one distinctive word.")
+                for a in found:
+                    label = (f"{a['kind']}: " if a.get("kind") else "") + a["name"] + (f"  ·  {a['number']}" if a["number"] else "") + (f"  ·  {a['postcode']}" if a["postcode"] else "")
+                    if st.button(label, key=f"bacc_{a['id']}", icon=":material/construction:", **FULL):
+                        open_build(_customer_details(a))
+                        st.rerun()
+        st.markdown("**Or start from the quote**")
+        st.caption("Upload the quote JSON from the quotation tool — the kit, software and broadband fill in, "
+                   "and it links to the Zoho customer with the same name. Bank details in the file are ignored.")
+        qup = st.file_uploader("Quote JSON", type=["json"], key="build_quote_up", label_visibility="collapsed")
+        if qup is not None and st.button("Start the build from this quote", type="primary",
+                                         icon=":material/upload_file:", key="build_quote_go", **FULL):
+            try:
+                fields, summary, company = read_quote(qup.getvalue())
+            except (ValueError, UnicodeDecodeError) as e:
+                st.error(f"Couldn't read that file: {e}")
+            else:
+                details = {"account_name": company}
+                if not DEMO and company:
+                    try:
+                        hit = [a for a in zoho_client().search_accounts(company)
+                               if a["name"].strip().lower() == company.strip().lower()]
+                        if hit:
+                            details = _customer_details(hit[0])
+                    except ZohoError:
+                        pass
+                open_build(details)
+                apply_quote(fields, summary, overwrite_customer=not ss.job.get("record_id"))
+                F["visit_type"], F["covered"] = "New installation", list(COVER_OPTIONS)
+                st.rerun()
+
+    # recent builds
+    rows, err = [], ""
+    if not DEMO:
+        try:
+            rows = _recent_builds(zoho_client(), BUILD_FIELD, str(id(zoho_client())))
+        except ZohoError as e:
+            err = str(e)
+    seen = {r["id"] for r in rows}
+    for p in sorted(HISTORY.glob("*.json"), reverse=True):  # builds done in this app that Zoho can't list yet
+        try:
+            rec = json.loads(p.read_text())
+        except Exception:
+            continue
+        if rec.get("kind") != "build" or (rec.get("account_id") and rec["account_id"] in seen):
+            continue
+        if rec.get("visit_date", "") < (date.today() - timedelta(days=60)).isoformat():
+            continue
+        seen.add(rec.get("account_id"))
+        rows.append({"id": rec.get("account_id"), "name": rec.get("customer"), "number": "", "postcode": "",
+                     "built": rec.get("visit_date"), "by": rec.get("engineer"), "local": True,
+                     "module": rec.get("record_module") or "Accounts", "ref": rec.get("ref")})
+    with st.container(key="card-recent-builds"):
+        section_header("2", "Built — ready to install", "Open the install job from the diary as normal; the build loads itself")
+        if err:
+            st.caption(f":orange[Couldn't list builds from Zoho — add the Date field '{BUILD_FIELD.replace('_', ' ')}' "
+                       f"(API name {BUILD_FIELD}) to Accounts. Builds done in this app still show below.]")
+        if not rows:
+            st.caption("No builds yet.")
+        for r in rows[:30]:
+            built = r.get("built") or ""
+            try:
+                built = date.fromisoformat(built[:10]).strftime("%d/%m/%Y")
+            except ValueError:
+                pass
+            c1, c2 = st.columns([3, 1], vertical_alignment="center")
+            with c1:
+                render_html(f"<div><b>{esc(r.get('name') or '—')}</b>"
+                            + (f" <span style='color:var(--muted)'>· {esc(r['number'])}</span>" if r.get("number") else "")
+                            + "<br>" + chip(f"Build completed {built}", "good") + chip("Ready to install", "accent")
+                            + (chip(f"by {r['by']}") if r.get("by") else "") + "</div>")
+            with c2:
+                if r.get("id") and st.button("Open build", key=f"ob_{r['id']}", icon=":material/edit:", **FULL):
+                    if DEMO or str(r["id"]).startswith("demo"):
+                        dj = next((j for j in demo_jobs(date.today(), ENG["name"]) if j["account_id"] == r["id"]), {})
+                        open_build({k: dj.get(k) for k in ("account_id", "account_name", "account_number", "address",
+                                                           "postcode", "contact_name", "contact_phone", "contact_email")}
+                                   | {"_module": "Demo"})
+                    else:
+                        open_build(_customer_details({"id": r["id"], "name": r.get("name"),
+                                                      "module": r.get("module", "Accounts")}))
+                    st.rerun()
+
+
 def link_account(account_id, module="Accounts"):
     """Attach an unlinked job to a Zoho account (or lead) and fill any empty customer boxes from it."""
     try:
@@ -1891,6 +2431,10 @@ def note_text(d):
                       f"users {d.get('users_configured') or 0}/{d.get('users_number') or 0} | DDI {d.get('ddi_range') or '-'}"]
         if d.get("features"):
             lines.append("Features: " + ", ".join(d["features"]))
+        if d.get("extensions"):
+            lines.append(f"Extension list: {len(d['extensions'])} users (on the PDF)")
+        if d.get("training"):
+            lines.append("Training given: " + ", ".join(d["training"]))
     if "Broadband & network" in cov:
         bls = d.get("bb_lines") or [d]
         for b in bls:
@@ -2153,6 +2697,32 @@ def do_sync():
 def done_screen():
     r = ss.result
     failed = [s for s in r["steps"] if s[1] is False]
+    if r.get("kind") == "build":
+        with st.container(key="card-done"):
+            section_header("!" if failed else "✓", f"Build {r['ref']} " + ("— needs attention" if failed else "complete"),
+                           r["customer"] or "")
+            rows = ""
+            for label, ok, detail in r["steps"]:
+                cls, ico = ("ok", "✓") if ok else (("fail", "!") if ok is False else ("skip", "–"))
+                rows += (f'<div class="pe-step-row"><div class="ico {cls}">{ico}</div><div><div class="l">{esc(label)}</div>'
+                         f'<div class="d">{esc(detail)}</div></div></div>')
+            render_html(rows)
+            if failed:
+                st.warning("Something didn't save to Zoho. Go back and try again — your build is still there.")
+                if st.button("Back to the build to retry", icon=":material/replay:", **FULL):
+                    ss.screen = "sheet"
+                    st.rerun()
+            else:
+                st.success("Stage 2: book the install as normal (internal engineer or subbie). When the install job is "
+                           "opened, this build fills the sheet in — including the extension list and Wi-Fi details.")
+            st.download_button("Build sheet (PDF)", data=r["build_pdf"], file_name=r["fname"], mime="application/pdf",
+                               icon=":material/download:", **FULL)
+        if st.button("Back to builds", type="primary", icon=":material/arrow_back:", **FULL):
+            ss.screen, ss.job, ss.F, ss.result = "jobs", None, {}, None
+            ss.home_mode = "Builds"
+            _recent_builds.clear()
+            st.rerun()
+        return
     with st.container(key="card-done"):
         section_header("!" if failed else "✓", f"Job sheet {r['ref']} sent" if not failed else f"Job sheet {r['ref']} — needs attention",
                        r["customer"] or "")
@@ -2219,14 +2789,21 @@ else:
 
 # hero rendered last so the stepper reflects this run
 screen = ss.screen
-sheet_ok = screen == "sheet" and not [p for p in problems() if "signature" not in p.lower() and "sign-off" not in p.lower()]
-signed = screen == "sheet" and bool(F.get("sig_engineer")) and (bool(F.get("sig_customer")) or bool(F.get("cust_unavailable")))
-states = {
-    "jobs": ["active", "", "", ""],
-    "sheet": ["done", "done" if sheet_ok else "active", "done" if signed else ("active" if sheet_ok else ""), ""],
-    "done": ["done", "done", "done", "done"],
-}[screen]
-labels = ["Pick job", "Fill in", "Sign off", "Synced"]
+is_build_view = (screen == "sheet" and building()) or (screen == "done" and (ss.result or {}).get("kind") == "build") \
+    or (screen == "jobs" and ss.get("home_mode") == "Builds" and not IS_SUBBIE)
+if is_build_view:
+    states = {"jobs": ["active", "", ""], "sheet": ["done", "active", ""],
+              "done": ["done", "done", "done"]}[screen]
+    labels = ["Pick customer", "Build", "Saved to Zoho"]
+else:
+    sheet_ok = screen == "sheet" and not [p for p in problems() if "signature" not in p.lower() and "sign-off" not in p.lower()]
+    signed = screen == "sheet" and bool(F.get("sig_engineer")) and (bool(F.get("sig_customer")) or bool(F.get("cust_unavailable")))
+    states = {
+        "jobs": ["active", "", "", ""],
+        "sheet": ["done", "done" if sheet_ok else "active", "done" if signed else ("active" if sheet_ok else ""), ""],
+        "done": ["done", "done", "done", "done"],
+    }[screen]
+    labels = ["Pick job", "Fill in", "Sign off", "Synced"]
 stepper = ""
 for i, (lab, stt) in enumerate(zip(labels, states)):
     if i:
@@ -2235,8 +2812,13 @@ for i, (lab, stt) in enumerate(zip(labels, states)):
 hour = datetime.now(UK).hour
 greet = "Morning" if hour < 12 else ("Afternoon" if hour < 17 else "Evening")
 first = ENG["name"].split(" ")[0]
-if screen == "jobs":
+if screen == "jobs" and is_build_view:
+    title, sub = f"{greet}, <span>{esc(first)}</span>", "Stage 1 — build a customer's system remotely, ready for the install."
+elif screen == "jobs":
     title, sub = f"{greet}, <span>{esc(first)}</span>", "Your jobs from Zoho. Open one to start the job sheet."
+elif screen == "sheet" and building():
+    title = f"{esc(F.get('customer_name') or 'New customer')} <span>build</span>"
+    sub = "Remote build — no customer sign-off at this stage"
 elif screen == "sheet":
     title = f"{esc(F.get('customer_name') or 'New job')} <span>job sheet</span>"
     sub = esc(F.get("visit_type") or "")
@@ -2246,7 +2828,8 @@ elif screen == "sheet":
 else:
     bad = ss.result and any(x[1] is False for x in ss.result["steps"])
     title, sub = (("Nearly <span>done</span>", "Some steps need attention — see below.") if bad
-                  else ("All <span>done</span>", "The job sheet has been sent."))
+                  else ("All <span>done</span>", "The build is saved and ready for the install." if is_build_view
+                        else "The job sheet has been sent."))
 eyebrow = ('<span class="dot demo"></span>Demo mode — not connected to Zoho' if DEMO
            else '<span class="dot"></span>Connected to Zoho')
 render_html(f'<div class="pe-hero"><div><div class="pe-eyebrow">{eyebrow}</div><div class="pe-title">{title}</div>'
