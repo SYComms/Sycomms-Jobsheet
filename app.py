@@ -126,6 +126,29 @@ BRAND = {
                          "https://www.google.com/search?q=sycomms#lrd=0x487a9f872fc7dac5:0xf3f891e916966e23,3,,,,"),
 }
 SEND_FROM = secret("email", "send_from", "support@sycomms.co.uk")  # every job sheet email goes from here
+BRAND["send_from"] = SEND_FROM
+
+
+def _brand_sw():
+    """South Wales Telecoms — overridable under [brand_sw] in Secrets."""
+    g = lambda k, d: secret("brand_sw", k, d)
+    return {"name": g("name", "South Wales Telecoms"), "phone": g("phone", "01792 004407"),
+            "email": g("email", "support@southwalestelecoms.co.uk"),
+            "office_email": g("office_email", BRAND["office_email"]),
+            "signoff": g("signoff", "Kind regards - South Wales Telecoms"),
+            "support_email": g("support_email", "support@southwalestelecoms.co.uk"),
+            "review_url": g("review_url", ""),
+            "send_from": g("send_from", "support@southwalestelecoms.co.uk")}
+
+
+_SW = _brand_sw()
+BRANDS = {BRAND["name"]: BRAND, _SW["name"]: _SW}
+BRAND_NAMES = list(BRANDS)
+
+
+def B():
+    """The brand this job sheet goes out under (chosen per sheet; SY Comms unless picked)."""
+    return BRANDS.get((ss.get("F") or {}).get("brand") or "", BRAND)
 DEMO = bool(secret("app", "demo_mode", False)) or secret("zoho") is None
 ASSIGN_FILE = DATA / "subbie_links.json"
 BUILD_FIELD = secret("zoho", "build_completed_field", "Build_Completed")  # Account date field stamped by "Complete build"
@@ -1136,6 +1159,8 @@ def subbie_entry(tok):
     if payload.get("s"):
         job["notes"] = ("Instructions from the office:\n" + payload["s"].strip()
                         + ("\n\n" + job["notes"] if job.get("notes") else ""))
+    if payload.get("br") in BRANDS:
+        job["brand"] = payload["br"]
     ss.engineer = {"name": payload["n"], "email": "", "subbie": True, "assigned_by": payload.get("b", "")}
     ss.subbie_token = tok
     ss.subbie = payload
@@ -1267,6 +1292,8 @@ def open_job(job):
         job["build"] = b  # None = looked, nothing built yet
         if b:
             apply_build(fresh, b)
+    if job.get("brand") in BRANDS:  # chosen by the office on the subbie link
+        fresh["brand"] = job["brand"]
     _start_sheet(job, fresh)
 
 
@@ -1370,6 +1397,8 @@ def subbie_panel(job):
         with st.form(f"subbie_form_{jid}", border=False):
             name = st.text_input("Subcontractor's name", placeholder="e.g. Dave Jones — goes on the job sheet")
             days = st.segmented_control("Link works for", list(LINK_DAYS), default="7 days", key=f"sub_days_{jid}")
+            brand = st.segmented_control("Job sheet branded as", BRAND_NAMES, default=BRAND_NAMES[0],
+                                         key=f"sub_brand_{jid}", required=True)
             note = st.text_area("Instructions for them (optional)", max_chars=400, height=80,
                                 placeholder="e.g. Key safe code is with reception. Ask for Laura on arrival.")
             go = st.form_submit_button("Create subbie link", icon=":material/link:", **FULL)
@@ -1382,7 +1411,7 @@ def subbie_panel(job):
                 exp = now + LINK_DAYS.get(days or "7 days", 7) * 86400
                 tok = make_subbie_token({"m": job["module"], "i": jid, "n": name, "b": ENG["name"],
                                          "t": int(now), "x": int(exp), "s": (note or "").strip()[:400],
-                                         "k": uuid.uuid4().hex[:6]})
+                                         "k": uuid.uuid4().hex[:6], "br": brand or BRAND_NAMES[0]})
                 base = app_base_url()
                 url = f"{base}/?job={tok}" if base else f"?job={tok}"
                 until = datetime.fromtimestamp(exp, UK).strftime("%a %-d %b, %H:%M")
@@ -1798,6 +1827,7 @@ def sheet_screen():
                                format="DD/MM/YYYY", key=wkey("visit_date"))
             F["visit_date"] = vd.isoformat()
         if building():
+            brand_picker()
             multi("covered", "What's being built?", COVER_OPTIONS)
         else:
             c1, c2 = st.columns(2)
@@ -1884,6 +1914,7 @@ def sheet_screen():
     # ---------------- send & sync
     with st.container(key="card-s6"):
         section_header(f"{n + 1:02d}", "Send & sync", "Check what happens when you press the button")
+        brand_picker()
         has_email = bool(re.match(r"[^@\s]+@[^@\s]+\.[^@\s]+$", (F.get("contact_email") or "").strip()))
         chk("email_customer", f"Email the customer a copy ({F.get('contact_email') or 'no email on file'})",
             disabled=not has_email)
@@ -1894,10 +1925,10 @@ def sheet_screen():
             F["email_office"], F["save_zoho"], F["mark_complete"] = True, True, True
             st.caption("The completed job sheet goes straight to the office.")
         else:
-            chk("email_office", f"Email the office ({BRAND['office_email'] or 'not set up'})",
-                disabled=not BRAND["office_email"])
+            chk("email_office", f"Email the office ({B()['office_email'] or 'not set up'})",
+                disabled=not B()["office_email"])
         if (F.get("email_customer") or F.get("email_office")) and not IS_SUBBIE:
-            st.caption(f"Emails are sent from **{SEND_FROM}** through Zoho.")
+            st.caption(f"Emails are sent from **{B()['send_from']}** through Zoho.")
             if not linked:
                 st.caption(":orange[This job isn't linked to a Zoho account, so Zoho can't send it"
                            + (" — it will go via the backup email instead.]" if secret("smtp") else ".]"))
@@ -1913,7 +1944,7 @@ def sheet_screen():
                         + "".join(chip(i, "warn") for i in issues))
         c1, c2 = st.columns([1, 1.6])
         with c1:
-            st.download_button("Preview PDF", data=lambda: build_pdf(_pdf_fields(), BRAND, "customer", prepare_photos()),
+            st.download_button("Preview PDF", data=lambda: build_pdf(_pdf_fields(), B(), "customer", prepare_photos()),
                                file_name=f"{F.get('job_no')}-preview.pdf", mime="application/pdf",
                                icon=":material/visibility:", on_click="ignore", **FULL)
         with c2:
@@ -1952,6 +1983,17 @@ def extensions_editor():
             F["extensions"] = F["_ext_seed"] = rows
             F["_ext_v"] = int(F.get("_ext_v", 0)) + 1
             st.rerun()
+
+
+def brand_picker():
+    """'Send as' — which company the PDF, thank-you card and emails are branded as."""
+    if F.get("brand") not in BRANDS:
+        F["brand"] = BRAND_NAMES[0]
+    if IS_SUBBIE or len(BRANDS) < 2:
+        return
+    F["brand"] = st.segmented_control("Send as", BRAND_NAMES, default=F["brand"], key=wkey("brand"), required=True)
+    b = B()
+    st.caption(f"Branded as **{b['name']}** · emails from {b['send_from']} · customer contact {b['support_email']} / {b['phone']}")
 
 
 def phones_card(n):
@@ -2060,7 +2102,7 @@ def build_sheet_rest():
                         + "".join(chip(i, "warn") for i in issues))
         c1, c2 = st.columns([1, 1.6])
         with c1:
-            st.download_button("Preview build sheet", data=lambda: build_pdf(_pdf_fields(), BRAND, "build"),
+            st.download_button("Preview build sheet", data=lambda: build_pdf(_pdf_fields(), B(), "build"),
                                file_name=f"{F.get('job_no')}-build-preview.pdf", mime="application/pdf",
                                icon=":material/visibility:", on_click="ignore", **FULL)
         with c2:
@@ -2139,7 +2181,7 @@ def built_panel(b):
 
 
 def build_note_text(d):
-    lines = [f"System build {d.get('job_no')} — completed by {d.get('engineer')} on {d.get('visit_date_display')}",
+    lines = [f"System build {d.get('job_no')} — completed by {d.get('engineer')} on {d.get('visit_date_display')}" + _brand_tag(d),
              "Stage 1 (remote build). Ready for install: " + (d.get("build_ready") or "not stated")]
     cov = d.get("covered") or []
     if "Phone system" in cov:
@@ -2177,7 +2219,7 @@ def do_build():
     safe_cust = _safe(d.get("customer_name") or "customer")[:40]
     with st.status("Completing build…", expanded=True) as status:
         st.write("Building the build sheet…")
-        pdf = build_pdf(d, BRAND, "build")
+        pdf = build_pdf(d, B(), "build")
         payload = build_payload()
         blob = json.dumps(payload, indent=1, default=str).encode()
         json_name = f"SYC-BUILD-{_safe(ref)}.json"
@@ -2412,8 +2454,12 @@ def _pdf_fields():
 # =====================================================================
 #  SYNC: Zoho + email + local record
 # =====================================================================
+def _brand_tag(d):
+    return f" — branded as {d['brand']}" if d.get("brand") and d["brand"] != BRAND_NAMES[0] else ""
+
+
 def note_text(d):
-    lines = [f"Job sheet {d.get('job_no')} — {d.get('visit_type')}",
+    lines = [f"Job sheet {d.get('job_no')} — {d.get('visit_type')}" + _brand_tag(d),
              f"Engineer: {d.get('engineer')}   Date: {d.get('visit_date_display')}   "
              f"Time on site: {d.get('arrival') or '?'}–{d.get('finish') or '?'}",
              f"Site contact: {d.get('contact_name') or '-'} {d.get('contact_phone') or ''}"]
@@ -2485,9 +2531,9 @@ def default_sender(emails):
 def deliver(to_email, to_name, subject, html, text, attachments, linked):
     """Send via Zoho (logged on the account). Falls back to the backup SMTP login if set up."""
     senders, _ = sender_options()
-    sender = next((x for x in senders if x["email"].lower() == SEND_FROM.lower() and x.get("type") != "smtp"), None)
+    sender = next((x for x in senders if x["email"].lower() == B()['send_from'].lower() and x.get("type") != "smtp"), None)
     if sender is None:  # not listed (or the list couldn't be read): send as the organisation address anyway
-        sender = {"email": SEND_FROM, "user_name": f"{BRAND['name']} Support", "type": "org_email"}
+        sender = {"email": B()['send_from'], "user_name": f"{B()['name']} Support", "type": "org_email"}
     zoho_err = None
     if linked and sender and sender.get("type") != "smtp":
         try:
@@ -2513,10 +2559,10 @@ def send_email(to, subject, body_html, body_text, attachments):
         raise RuntimeError("Email isn't set up in Secrets ([smtp]).")
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = f"{cfg.get('from_name', BRAND['name'])} <{cfg.get('from_email', cfg['user'])}>"
+    msg["From"] = f"{cfg.get('from_name', B()['name'])} <{cfg.get('from_email', cfg['user'])}>"
     msg["To"] = to
-    if BRAND["office_email"]:
-        msg["Reply-To"] = BRAND["office_email"]
+    if B()["office_email"]:
+        msg["Reply-To"] = B()["office_email"]
     msg.set_content(body_text)
     msg.add_alternative(body_html, subtype="html")
     for name, data, maintype, subtype in attachments:
@@ -2536,17 +2582,17 @@ def send_email(to, subject, body_html, body_text, attachments):
 
 def thanks_html():
     review = ""
-    if BRAND["review_url"]:
-        review = (f'<a href="{esc(BRAND["review_url"])}" style="display:inline-block;margin-top:12px;background:#00b5a3;'
+    if B().get("review_url"):
+        review = (f'<a href="{esc(B()["review_url"])}" style="display:inline-block;margin-top:12px;background:#00b5a3;'
                   'color:#ffffff;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:6px">'
                   '&#9733; Leave us a Google review</a>')
     return f"""
       <div style="background:#1f1450;color:#ffffff;padding:18px 22px;border-left:4px solid #00b5a3;margin-top:4px">
-        <div style="font-size:16px;font-weight:bold">Thank you for choosing {esc(BRAND['name'])}</div>
+        <div style="font-size:16px;font-weight:bold">Thank you for choosing {esc(B()['name'])}</div>
         <div style="font-size:13px;line-height:1.55;color:#d9d5f5;margin-top:6px">
           We really appreciate your business. For anything you need from here on — questions, changes or
-          support — email <a href="mailto:{esc(BRAND['support_email'])}" style="color:#00b5a3;font-weight:bold">{esc(BRAND['support_email'])}</a>
-          or call <a href="tel:{esc(BRAND['phone'].replace(' ', ''))}" style="color:#00b5a3;font-weight:bold">{esc(BRAND['phone'])}</a>
+          support — email <a href="mailto:{esc(B()['support_email'])}" style="color:#00b5a3;font-weight:bold">{esc(B()['support_email'])}</a>
+          or call <a href="tel:{esc(B()['phone'].replace(' ', ''))}" style="color:#00b5a3;font-weight:bold">{esc(B()['phone'])}</a>
           and our team will pick it up.</div>
         {('<div style="font-size:13px;color:#d9d5f5;margin-top:10px">Happy with the service? A quick Google review really helps us.</div>' + review) if review else ''}
       </div>"""
@@ -2560,7 +2606,7 @@ def customer_email(d):
     html = f"""
     <div style="font-family:Arial,sans-serif;color:#1d2333;max-width:600px">
       <div style="background:#1f1450;color:#fff;padding:18px 22px;border-bottom:3px solid #00b5a3">
-        <div style="font-size:12px;letter-spacing:2px;color:#00b5a3;font-weight:bold">{esc(BRAND['name']).upper()}</div>
+        <div style="font-size:12px;letter-spacing:2px;color:#00b5a3;font-weight:bold">{esc(B()['name']).upper()}</div>
         <div style="font-size:20px;font-weight:bold;margin-top:4px">Your engineer visit is complete</div>
       </div>
       <div style="padding:18px 22px;font-size:14px;line-height:1.55">
@@ -2571,9 +2617,9 @@ def customer_email(d):
         <p style="background:#f4f5fa;border-left:3px solid #00b5a3;padding:10px 12px"><b>Work carried out</b><br>{done}</p>
         {still}
         <p>If anything isn't working as it should, just reply to this email, contact our support team at
-        <a href="mailto:{esc(BRAND['support_email'])}" style="color:#00b5a3">{esc(BRAND['support_email'])}</a>
-        or call us on {esc(BRAND['phone'])}.</p>
-        <p>{esc(BRAND['signoff'])}</p>
+        <a href="mailto:{esc(B()['support_email'])}" style="color:#00b5a3">{esc(B()['support_email'])}</a>
+        or call us on {esc(B()['phone'])}.</p>
+        <p>{esc(B()['signoff'])}</p>
       </div>
       {thanks_html()}
     </div>"""
@@ -2581,8 +2627,8 @@ def customer_email(d):
             f"{(d.get('visit_type') or 'visit').lower()}. Your job sheet ({d.get('job_no')}) is attached.\n\n"
             f"Work carried out:\n{d.get('work_done')}\n\n"
             + (f"Still to do: {outstanding}\n\n" if outstanding else "")
-            + f"Any problems, reply to this email, contact {BRAND['support_email']} or call {BRAND['phone']}.\n\n{BRAND['signoff']}"
-            + (f"\n\nEnjoyed working with us? Leave us a Google review: {BRAND['review_url']}" if BRAND["review_url"] else ""))
+            + f"Any problems, reply to this email, contact {B()['support_email']} or call {B()['phone']}.\n\n{B()['signoff']}"
+            + (f"\n\nEnjoyed working with us? Leave us a Google review: {B()['review_url']}" if B().get("review_url") else ""))
     return html, text
 
 
@@ -2614,8 +2660,8 @@ def do_sync():
     steps = []
     with st.status("Completing job…", expanded=True) as status:
         st.write("Building the PDFs…")
-        cust_pdf = build_pdf(d, BRAND, "customer", photos)
-        office_pdf = build_pdf(d, BRAND, "office", photos)
+        cust_pdf = build_pdf(d, B(), "customer", photos)
+        office_pdf = build_pdf(d, B(), "office", photos)
         ref = d.get("job_no") or new_ref()
         safe_cust = _safe(d.get("customer_name") or "customer")[:40]
         fname = f"{ref}_{safe_cust}.pdf"
@@ -2649,7 +2695,7 @@ def do_sync():
             try:
                 h, t = customer_email(d)
                 where = deliver(d["contact_email"].strip(), d.get("contact_name"),
-                                f"Your {BRAND['name']} job sheet – {ref}", h, t,
+                                f"Your {B()['name']} job sheet – {ref}", h, t,
                                 [(fname, cust_pdf, "application", "pdf")], linked)
                 steps.append(("Customer emailed", True, where))
             except Exception as e:
@@ -2658,15 +2704,17 @@ def do_sync():
             steps.append(("Customer emailed", None, "Skipped"))
 
         # Office email
-        if F.get("email_office") and BRAND["office_email"]:
+        if F.get("email_office") and B()["office_email"]:
             st.write("Emailing the office…")
             try:
                 flags, h, t = office_email(d)
                 subj = f"Job sheet {ref} – {d.get('customer_name')} – {d.get('visit_type')}"
+                if _brand_tag(d):
+                    subj = f"[{d['brand']}] " + subj
                 if flags:
                     subj = f"[{flags[0]}] " + subj
                 atts = [(fname, office_pdf, "application", "pdf")]
-                where = deliver(BRAND["office_email"], "Office", subj, h, t, atts, linked)
+                where = deliver(B()["office_email"], "Office", subj, h, t, atts, linked)
                 steps.append(("Office emailed", True, where))
             except Exception as e:
                 steps.append(("Office emailed", False, str(e)))
@@ -2824,7 +2872,7 @@ elif screen == "sheet":
     sub = esc(F.get("visit_type") or "")
     if IS_SUBBIE:
         sub = (f"Hi {esc(first)} — fill this in on site, get the customer to sign, then press "
-               f"Complete &amp; sync job. It goes straight to the {esc(BRAND['name'])} office.")
+               f"Complete &amp; sync job. It goes straight to the {esc(B()['name'])} office.")
 else:
     bad = ss.result and any(x[1] is False for x in ss.result["steps"])
     title, sub = (("Nearly <span>done</span>", "Some steps need attention — see below.") if bad
