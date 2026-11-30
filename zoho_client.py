@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 UK = ZoneInfo("Europe/London")
-CODE_VERSION = "2026-11-27.1"  # bump when this file changes
+CODE_VERSION = "2026-11-30.1"  # bump when this file changes
 
 
 class ZohoError(Exception):
@@ -755,6 +755,59 @@ class ZohoClient:
     def attach_file(self, account_id, filename, content: bytes, mime="application/pdf", module="Accounts"):
         self._req("POST", f"{module}/{account_id}/Attachments",
                   files={"file": (filename, content, mime)})
+
+    def update_record(self, module, rid, data: dict):
+        """Update fields on one record (e.g. stamp Build Completed on the Account)."""
+        out = self._req("PUT", f"{module}/{rid}", json={"data": [data]})
+        rows = out.get("data") or []
+        if rows and str(rows[0].get("status", "")).lower() == "error":
+            d0 = rows[0]
+            raise ZohoError(f"{d0.get('code')}: {d0.get('message')} {json.dumps(d0.get('details', {}))[:150]}")
+        return True
+
+    def _raw(self, path) -> bytes:
+        url = f"{self.api_domain}/crm/{self.version}/{path.lstrip('/')}"
+        r = requests.get(url, headers={"Authorization": f"Zoho-oauthtoken {self._access_token()}"}, timeout=30)
+        if r.status_code >= 400:
+            raise ZohoError(f"Zoho {r.status_code} downloading {path.split('?')[0]}")
+        return r.content
+
+    def latest_build(self, account_id, module="Accounts") -> dict | None:
+        """Newest SYC-BUILD-*.json attached to the customer record, parsed — or None."""
+        if not account_id:
+            return None
+        try:
+            data = self._req("GET", f"{module}/{account_id}/Attachments",
+                             params={"fields": "id,File_Name,Created_Time", "per_page": 100})
+        except ZohoError:
+            return None
+        rows = [a for a in (data.get("data") or [])
+                if str(a.get("File_Name", "")).upper().startswith("SYC-BUILD-")
+                and str(a.get("File_Name", "")).lower().endswith(".json")]
+        if not rows:
+            return None
+        rows.sort(key=lambda a: a.get("Created_Time") or "", reverse=True)
+        try:
+            raw = self._raw(f"{module}/{account_id}/Attachments/{rows[0]['id']}")
+            out = json.loads(raw.decode("utf-8"))
+            out.setdefault("_meta", {})["file_name"] = rows[0].get("File_Name")
+            return out
+        except Exception:
+            return None
+
+    def recent_builds(self, field="Build_Completed", days=60) -> list[dict]:
+        """Accounts whose Build Completed date is within the last `days` days, newest first."""
+        since = (date.today() - timedelta(days=days)).isoformat()
+        q = (f"select id, Account_Name, Account_Number, Shipping_City, Shipping_Code, {field} "
+             f"from Accounts where {field} >= '{since}' order by {field} desc limit 100")
+        data = self._req("POST", "coql", json={"select_query": q})
+        out = []
+        for a in data.get("data") or []:
+            out.append({"id": a["id"], "name": a.get("Account_Name", ""),
+                        "number": a.get("Account_Number") or "",
+                        "town": a.get("Shipping_City") or "", "postcode": a.get("Shipping_Code") or "",
+                        "built": str(a.get(field) or "")[:10]})
+        return out
 
     # ------------------------------------------------------------ email via Zoho
     def from_addresses(self) -> list[dict]:
