@@ -146,6 +146,27 @@ def _thanks_card(brand):
     return KeepTogether([t])
 
 
+def _ext_table(exts):
+    """Extension list: Name / Ext / DDI / Handset / MAC."""
+    cols = ["Name", "Extension", "DDI", "Handset", "MAC"]
+    rows = [[_p(c.upper(), S_LABEL) for c in cols]]
+    for e in exts:
+        if not any(str(e.get(c) or "").strip() for c in cols):
+            continue
+        rows.append([_p(e.get(c)) for c in cols])
+    if len(rows) == 1:
+        return None
+    t = Table(rows, colWidths=[W * 0.27, W * 0.12, W * 0.2, W * 0.2, W * 0.21], repeatRows=1)
+    t.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BACKGROUND", (0, 0), (-1, 0), SOFT),
+        ("LINEBELOW", (0, 0), (-1, -1), 0.4, LINE),
+        ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    return t
+
+
 def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> bytes:
     photos = photos or []
     buf = io.BytesIO()
@@ -155,7 +176,9 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
     story = []
     vt = F.get("visit_type") or "Engineer visit"
     is_install = vt.lower().startswith("new install")
-    heading = "Installation Job Sheet" if is_install else "Engineer Visit Report"
+    is_build = copy == "build"
+    heading = ("System Build Sheet" if is_build else
+               "Installation Job Sheet" if is_install else "Engineer Visit Report")
 
     # ---- header band
     left = [_p(brand["name"].upper(), ParagraphStyle("b", parent=S_H2, textColor=ACCENT,
@@ -163,9 +186,9 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
             _p(heading, S_H1),
             _p("BUSINESS PHONES  •  BROADBAND  •  ROUTER & WI-FI", S_H2)]
     right = [_p(f"Job / Order No.  {F.get('job_no') or '—'}", S_HR),
-             _p(f"Visit date  {F.get('visit_date_display') or '—'}", S_HR),
-             _p(f"{vt}", S_HR),
-             _p("CUSTOMER COPY" if copy == "customer" else "OFFICE COPY",
+             _p(f"{'Built' if is_build else 'Visit date'}  {F.get('visit_date_display') or '—'}", S_HR),
+             _p("Remote build — stage 1" if is_build else f"{vt}", S_HR),
+             _p({"customer": "CUSTOMER COPY", "build": "INTERNAL — FOR INSTALLER"}.get(copy, "OFFICE COPY"),
                 ParagraphStyle("cp", parent=S_HR, textColor=ACCENT, fontName="Helvetica-Bold"))]
     hdr = Table([[left, right]], colWidths=[W * 0.62, W * 0.38])
     hdr.setStyle(TableStyle([
@@ -178,7 +201,7 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
 
     n = 1
     # ---- 1 customer
-    story += [_section(n, "Customer & visit details"), _grid([
+    story += [_section(n, "Customer & build details" if is_build else "Customer & visit details"), _grid([
         ("Customer / business name", F.get("customer_name")),
         ("Job / order no.", F.get("job_no")),
         ("Account no.", F.get("account_number")),
@@ -187,26 +210,38 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
         ("Postcode", F.get("postcode")),
         ("Contact number", F.get("contact_phone")),
         ("Email address", F.get("contact_email")),
+    ] + ([("Build date", F.get("visit_date_display")), ("Built by", F.get("engineer"))] if is_build else [
         ("Visit date", F.get("visit_date_display")),
         ("Engineer / installer", F.get("engineer")),
         ("Arrival / finish time", f"{F.get('arrival') or '—'}  –  {F.get('finish') or '—'}"),
-    ]), Spacer(1, 8)]
+    ])), Spacer(1, 8)]
     n += 1
 
     # ---- 2 work carried out / fault
+    if is_build:
+        story += [_section(n, "Build summary"), _grid([
+            ("Build checklist", F.get("build_checks")),
+            ("Number porting", F.get("porting")),
+            ("Port date", F.get("port_date")),
+            ("Ready for install?", F.get("build_ready")),
+        ]), _grid([("Build notes / for the installer", F.get("work_done"))], cols=1), Spacer(1, 8)]
+        n += 1
     pairs = [("Visit type", vt)]
-    if F.get("show_fault"):
+    if is_build:
+        pass
+    elif F.get("show_fault"):
         pairs += [("Fault category", F.get("fault_category")),
                   ("Cause found", F.get("root_cause")),
                   ("Outcome", F.get("fault_outcome")),
                   ("Parts / equipment used", F.get("parts_used"))]
     pairs += [("Billing", F.get("billable"))]
-    block = [_section(n, "Work carried out")]
-    if F.get("show_fault"):
-        block += [_grid([("Fault reported", F.get("fault_reported"))], cols=1)]
-    block += [_grid(pairs), _grid([("Work carried out / engineer notes", F.get("work_done"))], cols=1)]
-    story += block + [Spacer(1, 8)]
-    n += 1
+    if not is_build:
+        block = [_section(n, "Work carried out")]
+        if F.get("show_fault"):
+            block += [_grid([("Fault reported", F.get("fault_reported"))], cols=1)]
+        block += [_grid(pairs), _grid([("Work carried out / engineer notes", F.get("work_done"))], cols=1)]
+        story += block + [Spacer(1, 8)]
+        n += 1
 
     covered = F.get("covered") or []
 
@@ -221,8 +256,9 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
         story += [_section(n, "Phone system & handsets"), _grid([
             ("Phone system / platform", F.get("platform")),
             ("Handset make / model", F.get("handset_models")),
-            ("Handsets required", F.get("handsets_required")),
-            ("Handsets installed", F.get("handsets_installed")),
+            ("Handsets to install" if is_build else "Handsets required", F.get("handsets_required")),
+            ("Handsets provisioned" if is_build else "Handsets installed",
+             F.get("handsets_provisioned") if is_build else F.get("handsets_installed")),
             ("Handset type(s)", types),
             ("Software included?", F.get("software_included")),
             ("Software / application", F.get("software_name") if F.get("software_included") == "Yes" else "—"),
@@ -231,7 +267,11 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
             ("Users configured", F.get("users_configured")),
             ("Extensions / DDI range", F.get("ddi_range")),
             ("Features configured", feats),
-        ]), _grid([("Equipment serials / MAC addresses", F.get("serials"))], cols=1), Spacer(1, 8)]
+        ]), _grid([("Equipment serials / MAC addresses", F.get("serials"))], cols=1)]
+        et = _ext_table(F.get("extensions") or [])
+        if et is not None:
+            story += [Spacer(1, 6), _p("EXTENSION LIST", S_LABEL), Spacer(1, 2), et]
+        story += [Spacer(1, 8)]
         n += 1
 
     # ---- 4 broadband
@@ -250,7 +290,7 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
             title = "Broadband & network"
             if len(lines) > 1:
                 title += f" — line {L.get('line_no')}" + (f" ({L['bb_site']})" if L.get("bb_site") else "")
-            story += [_section(n, title), _grid([
+            rows = [
                 ("Broadband type", bb),
                 ("Provider / package", " – ".join(x for x in [L.get("provider"), L.get("package")] if x)),
                 ("Expected speed (down / up)", f"{L.get('exp_down') or '—'} / {L.get('exp_up') or '—'} Mbps"),
@@ -267,10 +307,20 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
                 ("Network checks", L.get("network_checks")),
                 ("Coverage / signal checked", L.get("coverage_checked")),
                 ("Password handed over securely", L.get("pw_handover")),
-            ]), Spacer(1, 8)]
+            ]
+            if is_build:
+                onsite = {"Measured speed (down / up)", "Network checks", "Coverage / signal checked",
+                          "Password handed over securely"}
+                rows = [r for r in rows if r[0] not in onsite]
+            story += [_section(n, title), _grid(rows), Spacer(1, 8)]
         n += 1
 
-    # ---- testing & sign-off
+    # ---- testing & sign-off (not on the build sheet)
+    if is_build:
+        story += [_section(n, "Next step"), _grid([(
+            "Stage 2", "Install & handover — connect handsets, test calls and Wi-Fi, train the customer "
+                       "and get their sign-off. This build is loaded automatically when the install job is opened.")],
+            cols=1)]
     sign_rows = []
     if F.get("cust_unavailable"):
         cust_sig = _p(f"Customer not available to sign — {F.get('unavailable_reason') or 'no reason given'}", S_SMALL)
@@ -294,9 +344,12 @@ def build_pdf(F: dict, brand: dict, copy: str = "customer", photos=None) -> byte
         test_pairs.append(("Phone calls tested", calls))
     if "Broadband & network" in covered:
         test_pairs.append(("Broadband / Wi-Fi tested", F.get("bb_tested")))
+    if F.get("training"):
+        test_pairs.append(("Training given", F.get("training")))
     test_pairs += [("Customer shown how to use system", F.get("shown_system")),
                    ("Follow-up visit needed?", F.get("followup_needed"))]
-    story.append(KeepTogether([
+    if not is_build:
+      story.append(KeepTogether([
         _section(n, "Testing, handover & customer sign-off"),
         _grid(test_pairs),
         _grid([("Outstanding items / issues", F.get("outstanding"))], cols=1),
