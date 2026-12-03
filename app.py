@@ -152,7 +152,7 @@ def B():
 DEMO = bool(secret("app", "demo_mode", False)) or secret("zoho") is None
 ASSIGN_FILE = DATA / "subbie_links.json"
 BUILD_FIELD = secret("zoho", "build_completed_field", "Build_Completed")  # Account date field stamped by "Complete build"
-LINK_DAYS = {"1 day": 1, "3 days": 3, "7 days": 7, "14 days": 14}
+LINK_DAYS = {"1 day": 1, "3 days": 3, "7 days": 7, "14 days": 14, "30 days": 30}
 
 
 # =====================================================================
