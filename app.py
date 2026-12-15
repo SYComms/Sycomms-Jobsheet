@@ -1,519 +1,114 @@
 """
-SY Comms — Engineer Job Sheets
-Mobile-first Streamlit app for engineers on site.
-
-Flow:  log in  →  pick today's job (pulled from Zoho)  →  fill in the sheet
-       →  customer + engineer sign on screen  →  "Complete & sync job"
-       →  PDF + note saved to the Zoho account, appointment marked complete,
-          customer and office emailed.
-
-Files:  app.py (this), zoho_client.py (Zoho API), pdf_builder.py (PDF)
+Phone Book Manager – lets each customer on a shared Grandstream UCM manage
+their own LDAP phone book, and gives SY Comms an admin view to set them up.
 """
 from __future__ import annotations
 
 import hashlib
 import hmac
-import base64
 import html as html_lib
-import time
-import io
+import inspect
 import json
 import re
-import smtplib
-import ssl
-import urllib.parse
-import uuid
-from datetime import date, datetime, time as dtime, timedelta
-from email.message import EmailMessage
-from pathlib import Path
-from zoneinfo import ZoneInfo
+import secrets as pysecrets
+import string
+import time
+from urllib.parse import urlparse
 
 import pandas as pd
-import requests
 import streamlit as st
-from PIL import Image, ImageOps
 
-from pdf_builder import build_pdf
-import zoho_client as _zc
-from zoho_client import ZohoClient, ZohoError, demo_jobs
+import importlib
 
-CODE_VERSION = getattr(_zc, "CODE_VERSION", "old")
-if CODE_VERSION == "old" or not hasattr(ZohoClient, "is_deals"):
-    st.error("zoho_client.py on GitHub is an older version than app.py. Upload all the files from the "
-             "latest zip (app.py, zoho_client.py and pdf_builder.py), then reboot the app.")
-    st.stop()
+import ucm as _ucm_mod
+import phonebook as _pb_mod
+import store as _store_mod
+import wave as _wave_mod
 
-UK = ZoneInfo("Europe/London")
-DATA = Path(__file__).parent / "data"
-DRAFTS = DATA / "drafts"
-HISTORY = DATA / "jobsheets"
-BUILDS = DATA / "builds"
-for _d in (DRAFTS, HISTORY, BUILDS):
-    _d.mkdir(parents=True, exist_ok=True)
+# Streamlit Cloud re-runs app.py after a GitHub push but can keep OLD copies of these helper files in memory.
+# Reloading them every run (cheap) means a push always takes full effect – no reboot needed.
+for _m in (_ucm_mod, _pb_mod, _store_mod, _wave_mod):
+    importlib.reload(_m)
 
-st.set_page_config(page_title="SY Comms Job Sheets", page_icon="🛠️", layout="centered")
+import phonebook as pb
+from store import GitHubStore, LocalStore, StoreError, new_key
+import wave as wv
+import welcome
+from ucm import BASE_DN, PROTECTED_DNS, VERSION, MockUCM, UCMClient, UCMError, dn_for
 
-# =====================================================================
-#  EDITABLE LISTS — change these to suit the kit you install
-# =====================================================================
-VISIT_TYPES = [
-    "New installation",
-    "Fault / repair",
-    "Additional equipment / moves & changes",
-    "Maintenance / health check",
-    "Site survey",
-    "Collection / removal of equipment",
-]
-FAULT_TYPES = {"Fault / repair", "Maintenance / health check"}
-COVER_OPTIONS = ["Phone system", "Broadband & network"]
+st.set_page_config(page_title="Phone Book Manager", page_icon="📇", layout="wide")
 
-QUOTE_PLATFORM = "UCM"      # the platform quotes from the quotation tool are sold on
-PLATFORMS = ["UCM", "Legacy"]
-HANDSET_MAKES = ["Grandstream", "Yealink", "Mix", "Other"]
-HANDSET_TYPES = ["Desk phone", "Cordless", "DECT", "Softphone"]
-SOFTWARE = ["Mobile softphone", "Call recording portal", "Call Scope", "Wallboard"]
-FEATURES = ["Voicemail", "Voicemail to email", "Call groups / hunt groups", "Auto-attendant / IVR",
-            "Call recording", "Out-of-hours routing", "Call queues", "Music on hold", "Call Scope"]
-BB_TYPES = ["Full Fibre (FTTP)", "Fibre to cabinet (FTTC)", "SoGEA", "Ethernet leased line", "4G / 5G", "Other"]
-# Broadband packages — same list as the SY Comms pricebook (quoting app). Keep in step with it.
-BB_PACKAGES = ["FTTP 40/10 Unlimited", "FTTP 80/20 Unlimited", "FTTP 115/20 Unlimited", "FTTP 160/30 Unlimited",
-               "FTTP 220/30 Unlimited", "FTTP 330/50 Unlimited", "FTTP 550/75 Unlimited", "FTTP 1000/115 Unlimited",
-               "SOGEA 40/10 Unlimited", "SOGEA 80/20 Unlimited", "Leased Line / Other"]
-PROVIDERS = ["SY", "Gamma", "BT Wholesale", "TalkTalk Business", "Zen", "Openreach (via SY)", "Customer's own"]
-ROUTERS = ["Draytek Vigor 2927 (FTTP/SoGEA)", "Draytek 2927LAC (FTTP/Leased Line)", "Grandstream GWN7062E (FTTP)",
-           "Zyxel DX Series (FTTP)", "TP Link NX200 (4G/5G)", "Customer's own router"]  # pricebook routers
-NETWORK_CHECKS = ["Internet working", "Wi-Fi tested", "Wired connection tested", "Speed test completed"]
-CALL_TESTS = ["Inbound", "Outbound", "Internal", "Emergency call process explained"]
-FAULT_CATEGORIES = ["No inbound calls", "No outbound calls", "No dial tone / handsets offline", "Call quality / one-way audio",
-                    "Handset fault", "Voicemail / call routing", "Broadband down", "Slow broadband",
-                    "Wi-Fi coverage / drop-outs", "Router fault", "Power / cabling", "Other"]
-ROOT_CAUSES = ["Configuration / routing", "Handset hardware", "Router / network equipment", "Cabling / patching",
-               "Carrier / provider network fault", "Power issue", "Customer equipment / changes",
-               "User training", "No fault found", "Other"]
-FAULT_OUTCOMES = ["Resolved", "Temporary fix", "Return visit needed", "Escalated to carrier / provider"]
-BILLING = ["Covered under contract", "Chargeable", "Office to confirm"]
-# ---- two-stage installs: stage 1 remote build, stage 2 install & handover
-BUILD_CHECKS = ["Users & extensions created", "Handsets provisioned (MACs added)", "Call routing / hunt groups set up",
-                "IVR / opening hours set up", "Voicemail to email tested", "Call recording / Call Scope set up",
-                "Mobile softphone accounts created", "Router pre-configured", "Test calls made",
-                "Number porting submitted"]
-PORTING = ["No porting", "Port submitted", "Port date confirmed", "Ported"]
-TRAINING = ["Answering & transferring calls", "Voicemail", "Hunt groups / call groups", "Opening hours / night mode",
-            "Mobile app / Wave softphone installed", "Call recording portal login", "Call Scope"]
-EXT_COLS = ["Name", "Extension", "DDI", "Handset", "MAC"]
-UNAVAILABLE_REASONS = ["Customer not on site", "Customer declined to sign", "Signed on paper", "Other"]
-
-# =====================================================================
-#  SETTINGS / SECRETS
-# =====================================================================
-def secret(section, key=None, default=None):
-    try:
-        s = st.secrets[section]
-        return s if key is None else s.get(key, default)
-    except Exception:
-        return default
-
-
-BRAND = {
-    "name": secret("brand", "name", "SY Comms"),
-    "phone": secret("brand", "phone", "01743 667419"),
-    "email": secret("brand", "email", "hello@sycomms.co.uk"),
-    "office_email": secret("brand", "office_email", ""),
-    "signoff": secret("brand", "signoff", "Kind regards - Sy Communications"),
-    "support_email": secret("brand", "support_email", "support@sycomms.co.uk"),
-    # Google review page — the "#lrd=…,3" part opens Google's "write a review" box for SY Comms
-    "review_url": secret("brand", "review_url",
-                         "https://www.google.com/search?q=sycomms#lrd=0x487a9f872fc7dac5:0xf3f891e916966e23,3,,,,"),
-}
-SEND_FROM = secret("email", "send_from", "support@sycomms.co.uk")  # every job sheet email goes from here
-BRAND["send_from"] = SEND_FROM
-
-
-def _brand_sw():
-    """South Wales Telecoms — overridable under [brand_sw] in Secrets."""
-    g = lambda k, d: secret("brand_sw", k, d)
-    return {"name": g("name", "South Wales Telecoms"), "phone": g("phone", "01792 004407"),
-            "email": g("email", "support@southwalestelecoms.co.uk"),
-            "office_email": g("office_email", BRAND["office_email"]),
-            "signoff": g("signoff", "Kind regards - South Wales Telecoms"),
-            "support_email": g("support_email", "support@southwalestelecoms.co.uk"),
-            "review_url": g("review_url", ""),
-            "send_from": g("send_from", "support@southwalestelecoms.co.uk")}
-
-
-_SW = _brand_sw()
-BRANDS = {BRAND["name"]: BRAND, _SW["name"]: _SW}
-BRAND_NAMES = list(BRANDS)
-
-
-def B():
-    """The brand this job sheet goes out under (chosen per sheet; SY Comms unless picked)."""
-    return BRANDS.get((ss.get("F") or {}).get("brand") or "", BRAND)
-DEMO = bool(secret("app", "demo_mode", False)) or secret("zoho") is None
-ASSIGN_FILE = DATA / "subbie_links.json"
-BUILD_FIELD = secret("zoho", "build_completed_field", "Build_Completed")  # Account date field stamped by "Complete build"
-LINK_DAYS = {"1 day": 1, "3 days": 3, "7 days": 7, "14 days": 14, "30 days": 30}
-
-
-# =====================================================================
-#  SUBCONTRACTOR ("SUBBIE") LINKS
-#  The office creates a signed link for ONE job. The link carries the Zoho booking ID,
-#  the subbie's name and an expiry date, sealed with a secret key so it can't be edited
-#  or guessed. Whoever opens it sees that one job sheet and nothing else — no login,
-#  no diary, no other customers. Nothing needs storing, so links survive app restarts.
-# =====================================================================
-def _link_key():
-    k = secret("app", "link_secret") or secret("app", "admin_password")
-    return hashlib.sha256(("sycomms-subbie-links|" + str(k)).encode()).digest() if k else None
-
-
-def _b64(b: bytes) -> str:
-    return base64.urlsafe_b64encode(b).decode().rstrip("=")
-
-
-def _unb64(s_: str) -> bytes:
-    return base64.urlsafe_b64decode(s_ + "=" * (-len(s_) % 4))
-
-
-def make_subbie_token(payload: dict) -> str:
-    body = _b64(json.dumps(payload, separators=(",", ":")).encode())
-    sig = _b64(hmac.new(_link_key(), body.encode(), hashlib.sha256).digest()[:18])
-    return f"{body}.{sig}"
-
-
-def read_subbie_token(tok: str):
-    """(payload, None) for a genuine, in-date link; (None, reason) otherwise."""
-    key = _link_key()
-    if not key:
-        return None, "Subcontractor links aren't switched on for this app."
-    try:
-        body, sig = str(tok).strip().split(".", 1)
-        good = _b64(hmac.new(key, body.encode(), hashlib.sha256).digest()[:18])
-        if not hmac.compare_digest(good, sig):
-            return None, "This link isn't valid. Please check you've copied the whole link, or ask the office for a new one."
-        payload = json.loads(_unb64(body))
-    except Exception:
-        return None, "This link isn't valid. Please check you've copied the whole link, or ask the office for a new one."
-    if time.time() > float(payload.get("x") or 0):
-        return payload, "This link has expired. Please ask the office for a new one."
-    return payload, None
-
-
-def app_base_url():
-    u = secret("app", "public_url")
-    if u:
-        return str(u).rstrip("/")
-    try:
-        u = st.context.url or ""
-    except Exception:
-        u = ""
-    return u.split("?")[0].rstrip("/")
-
-
-def subbie_assignments():
-    try:
-        return json.loads(ASSIGN_FILE.read_text())
-    except Exception:
-        return {}
-
-
-def record_assignment(job_id, info):
-    try:
-        data = subbie_assignments()
-        data[str(job_id)] = info
-        ASSIGN_FILE.write_text(json.dumps(data, default=str))
-    except OSError:
-        pass
-
-
-def engineer_names():
-    """Names offered on the login screen: [app] engineer_names in Secrets, else Zoho users."""
-    names = list(secret("app", "engineer_names", []) or [])
-    if not names and not DEMO and zoho_client():
-        try:
-            names = sorted({u["name"] for u in zoho_client().users().values() if u.get("name")})
-        except Exception:
-            names = []
-    return names
-
-
-@st.cache_resource(show_spinner=False)
-def _zoho_for(code_version: str, cfg_json: str):
-    return ZohoClient(json.loads(cfg_json))
-
-
-def zoho_client():
-    """One shared Zoho connection, rebuilt automatically whenever the code or the
-    [zoho] Secrets change (so a stale connection can never linger after an update)."""
-    cfg = secret("zoho")
-    over = st.session_state.get("_zoho_over")
-    if not cfg and not over:
-        return None
-    cfg = dict(cfg or {})
-    if over:  # a token just made on the Zoho connection page, used before Secrets are updated
-        cfg.update(over)
-    return _zoho_for(CODE_VERSION, json.dumps(cfg, sort_keys=True, default=str))
-
-
-# The scope this app needs. Everything it does: read the diary (Deals + Meetings) and customers,
-# add the note + PDF, send emails through Zoho, list sending addresses and users.
-ZOHO_SCOPE = ("ZohoCRM.modules.ALL,ZohoCRM.settings.emails.READ,ZohoCRM.send_mail.all.CREATE,"
-              "ZohoCRM.Files.CREATE,ZohoCRM.users.READ,ZohoCRM.coql.READ")
-
-
-def _zoho_checks(cfg):
-    """Try each thing the app needs with these credentials; returns [(label, ok, note)]."""
-    z = ZohoClient(cfg)
-    out = []
-    tests = [
-        ("Log in to Zoho", lambda: z._access_token()),
-        ("Read the diary — Deals", lambda: z._req("GET", "Deals", params={"fields": "Deal_Name", "per_page": 1})),
-        ("Read the diary — Meetings", lambda: z._req("GET", "Events", params={"fields": "Event_Title", "per_page": 1})),
-        ("Read customer accounts", lambda: z._req("GET", "Accounts", params={"fields": "Account_Name", "per_page": 1})),
-        ("List sending addresses (hello@, support@…)", lambda: z.from_addresses()),
-        ("List Zoho users (names on the login screen)", lambda: z._req("GET", "users", params={"type": "ActiveUsers", "per_page": 1})),
-    ]
-    for label, fn in tests:
-        try:
-            fn()
-            out.append((label, True, ""))
-        except Exception as e:
-            out.append((label, False, str(e)[:160]))
-        if label == "Log in to Zoho" and not out[-1][1]:
-            break
-    return out
-
-
-def zoho_setup_ui(kp="_zt"):
-    """Same flow as the quotation tool: copy the scope, paste the grant code, get a refresh token."""
-    zs = dict(secret("zoho") or {})
-    acc_url = zs.get("accounts_url", "https://accounts.zoho.eu").rstrip("/")
-    st.markdown("**1. At api-console.zoho.eu → Self Client → Generate Code, paste this scope:**")
-    st.code(ZOHO_SCOPE, language=None, wrap_lines=True)
-    st.caption("Set Time Duration to 10 minutes and click Create. The code only works once and expires quickly, "
-               "so paste it below straight away.")
-    cid = st.text_input("Client ID", value=zs.get("client_id", ""), key=f"{kp}_cid")
-    have_cs = zs.get("client_secret", "")
-    cs = st.text_input("Client Secret", value="", type="password", key=f"{kp}_cs",
-                       placeholder=(f"Leave blank to use the one in Secrets ({len(have_cs)} characters)"
-                                    if have_cs else "Paste the client secret"))
-    st.markdown("**2. Paste the code Zoho gives you:**")
-    code = st.text_input("Grant code", key=f"{kp}_code", placeholder="1000.xxxxxxxx.xxxxxxxx")
-    if st.button("Create refresh token", type="primary", key=f"{kp}_make", **FULL):
-        clean = lambda v: "".join(str(v or "").split()).strip("\"'")
-        cid_c, code_c, cs_c = clean(cid), clean(code), clean(cs or have_cs)
-        if not (cid_c and cs_c and code_c):
-            st.error("Fill in the Client ID, Client Secret and the grant code first.")
-        elif len(cs_c) < 30:
-            st.error(f"The Client Secret looks too short ({len(cs_c)} characters — a real one is about 42). "
-                     "Nothing was sent to Zoho, so your grant code is still unused. Paste the full secret and try again.")
-        else:
-            try:
-                r = requests.post(f"{acc_url}/oauth/v2/token", timeout=20, data={
-                    "grant_type": "authorization_code", "client_id": cid_c, "client_secret": cs_c, "code": code_c})
-                try:
-                    j = r.json()
-                except ValueError:
-                    j = None
-                if j and j.get("refresh_token"):
-                    ss[f"{kp}_result"] = {"rt": j["refresh_token"], "cid": cid_c, "cs": cs_c,
-                                          "scope": j.get("scope", "")}
-                    ss.pop(f"{kp}_checks", None)
-                elif j:
-                    ss.pop(f"{kp}_result", None)
-                    err = j.get("error", r.status_code)
-                    hint = {"invalid_code": "the code has already been used or has expired — generate a fresh one and paste it straight away.",
-                            "invalid_client": "the Client ID or Client Secret doesn't match — check they're from the same Self Client.",
-                            "invalid_client_secret": "the Client Secret is wrong — paste the full secret."}.get(str(err), "generate a fresh code and try again.")
-                    st.error(f"Zoho said '{err}': {hint}")
-                else:
-                    st.error(f"Zoho rejected the request (status {r.status_code}). Most likely the Client Secret is wrong or cut off.")
-            except requests.RequestException as e:
-                st.error(f"Couldn't reach Zoho: {e}")
-
-    res = ss.get(f"{kp}_result")
-    if res:
-        st.success("Refresh token created. In Streamlit → Manage app → Settings → Secrets, replace the "
-                   "refresh_token line under [zoho] with this, save, then reboot the app:")
-        st.code(f'refresh_token = "{res["rt"]}"', language="toml", wrap_lines=True)
-        if res["cid"] != zs.get("client_id", ""):
-            st.caption("You used a different Client ID from the one in Secrets — update client_id and client_secret too.")
-        c1, c2 = st.columns(2)
-        with c1:
-            if st.button("Check what it can do", icon=":material/fact_check:", key=f"{kp}_check", **FULL):
-                cfg = dict(zs, client_id=res["cid"], client_secret=res["cs"], refresh_token=res["rt"])
-                with st.spinner("Checking with Zoho…"):
-                    ss[f"{kp}_checks"] = _zoho_checks(cfg)
-        with c2:
-            if st.button("Use it now (until Secrets are updated)", icon=":material/bolt:", key=f"{kp}_use", **FULL):
-                ss["_zoho_over"] = {"client_id": res["cid"], "client_secret": res["cs"], "refresh_token": res["rt"]}
-                try:
-                    fetch_jobs.clear()
-                except NameError:
-                    pass
-                st.success("This session is now using the new token. Still paste it into Secrets so it sticks.")
-        for label, ok, note in ss.get(f"{kp}_checks") or []:
-            st.markdown(f"{'✅' if ok else '❌'} **{esc(label)}**" + (f"  \n<span style='color:var(--muted);font-size:.8rem'>{esc(note)}</span>" if note else ""),
-                        unsafe_allow_html=True)
-
-
-def zoho_setup_gate():
-    """Office-only panel on the login screen, behind the admin password (or the app password if none is set)."""
-    with st.expander("Office: Zoho connection", icon=":material/key:"):
-        admin_pw = secret("app", "admin_password") or secret("app", "password")
-        if not ss.get("_zoho_admin"):
-            pw = st.text_input("Admin password", type="password", key="_zt_admin_pw")
-            if st.button("Unlock", key="_zt_admin_go", icon=":material/lock_open:"):
-                if admin_pw and hmac.compare_digest(str(admin_pw), (pw or "").strip()):
-                    ss["_zoho_admin"] = True
-                    st.rerun()
-                st.error("That password isn't right.")
-            return
-        zoho_setup_ui()
-
-
-# =====================================================================
-#  DESIGN
-# =====================================================================
+# ============================================================ design system
 CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
 :root{--bg:#0A0E1A;--surface:#111827;--surface-2:#161F33;--surface-3:#1C2740;--border:rgba(148,163,184,.14);--border-strong:rgba(148,163,184,.26);--text:#E7EAF3;--muted:#8C98B0;--faint:#5E6A82;--accent:#7C83FF;--accent-2:#38D6F5;--accent-soft:rgba(124,131,255,.14);--good:#34D399;--warn:#FBBF24;--risk:#FB923C;--bad:#F87171;--radius:14px;--grad:linear-gradient(135deg,#7C83FF 0%,#38D6F5 100%);}
 html,body,[class*="css"],.stApp,button,input,textarea,select{font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif!important}
 .stApp{background:radial-gradient(1200px 500px at 85% -10%,rgba(56,214,245,.07),transparent 60%),radial-gradient(900px 500px at 10% -20%,rgba(124,131,255,.10),transparent 60%),var(--bg)}
 [data-testid="stHeader"]{background:transparent}[data-testid="stDecoration"]{display:none}footer{visibility:hidden}
-.block-container{padding-top:1.2rem!important;padding-bottom:4rem!important;max-width:880px}
-[data-testid="stWidgetLabel"] p{font-size:.74rem!important;font-weight:600!important;color:var(--muted)!important;text-transform:uppercase;letter-spacing:.06em}
+.block-container{padding-top:1.6rem!important;padding-bottom:3rem!important;max-width:1400px}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#0D1322 0%,#0A0E1A 100%);border-right:1px solid var(--border)}
+[data-testid="stWidgetLabel"] p{font-size:.76rem!important;font-weight:600!important;color:var(--muted)!important;text-transform:uppercase;letter-spacing:.06em}
 [data-testid="stCaptionContainer"]{color:var(--muted)!important}
-.st-key-card-login,[class*="st-key-card-"]{background:linear-gradient(180deg,rgba(22,31,51,.85) 0%,rgba(17,24,39,.85) 100%);border:1px solid var(--border)!important;border-radius:var(--radius);padding:20px 20px 16px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 20px 40px -24px rgba(0,0,0,.6);margin-bottom:14px}
-[class*="st-key-card-job-done"]{border-color:rgba(52,211,153,.35)!important}
+[class*="st-key-card-"]{background:linear-gradient(180deg,rgba(22,31,51,.85) 0%,rgba(17,24,39,.85) 100%);border:1px solid var(--border)!important;border-radius:var(--radius);padding:22px 22px 18px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 20px 40px -24px rgba(0,0,0,.6);margin-bottom:18px}
 [data-baseweb="input"],[data-baseweb="select"]>div,[data-baseweb="textarea"]{background:var(--surface)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important}
 [data-baseweb="input"]:focus-within,[data-baseweb="select"]>div:focus-within,[data-baseweb="textarea"]:focus-within{border-color:var(--accent)!important;box-shadow:0 0 0 3px var(--accent-soft)!important}
 [data-baseweb="input"]>div,[data-baseweb="base-input"]{background:transparent!important}
-[data-testid="stTextInputRootElement"],[data-testid="stTextAreaRootElement"],[data-testid="stNumberInputContainer"],[data-testid="stDateInputField"],[data-testid="stTimeInputTimeDisplay"],[data-testid="stSelectbox"] [role="group"],[data-testid="stMultiSelect"] [role="group"]{background:var(--surface)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important}
-[data-testid="stTextInputRootElement"]:focus-within,[data-testid="stTextAreaRootElement"]:focus-within,[data-testid="stNumberInputContainer"]:focus-within,[data-testid="stDateInputField"]:focus-within,[data-testid="stTimeInputTimeDisplay"]:focus-within,[data-testid="stSelectbox"] [role="group"]:focus-within,[data-testid="stMultiSelect"] [role="group"]:focus-within{border-color:var(--accent)!important;box-shadow:0 0 0 3px var(--accent-soft)!important}
-.stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:10px!important;font-weight:600!important;border:1px solid var(--border-strong)!important;background:var(--surface-2)!important;color:var(--text)!important;transition:all .15s ease;min-height:44px}
+.stButton button,.stDownloadButton button,.stFormSubmitButton button{border-radius:10px!important;font-weight:600!important;border:1px solid var(--border-strong)!important;background:var(--surface-2)!important;color:var(--text)!important;transition:all .15s ease}
 .stButton button:hover,.stDownloadButton button:hover{border-color:var(--accent)!important;transform:translateY(-1px)}
 .stButton button[kind="primary"],.stDownloadButton button[kind="primary"],.stFormSubmitButton button,[data-testid="stBaseButton-primary"]{background:var(--grad)!important;border:none!important;color:#0A0E1A!important;box-shadow:0 8px 24px -10px rgba(124,131,255,.8)}
 .stButton button[kind="primary"] p,[data-testid="stBaseButton-primary"] p,.stFormSubmitButton button p,.stDownloadButton button[kind="primary"] p{color:#0A0E1A!important;font-weight:700!important}
-.stButton button:disabled{opacity:.45;transform:none}
+[data-testid="stTabs"] [role="tablist"],[data-baseweb="tab-list"]{gap:4px;background:var(--surface);padding:4px;border-radius:12px;border:1px solid var(--border);width:fit-content}
+[data-testid="stTabs"] [role="tab"],[data-baseweb="tab"]{border-radius:9px!important;padding:8px 16px!important;color:var(--muted)!important;background:transparent!important}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"],[data-baseweb="tab"][aria-selected="true"]{background:var(--surface-3)!important;color:var(--text)!important}
+[data-baseweb="tab-highlight"],[data-baseweb="tab-border"],[data-testid="stTabs"] .react-aria-SelectionIndicator{display:none!important}
+[data-testid="stDataFrame"]{border:1px solid var(--border);border-radius:12px;overflow:hidden}
 [data-testid="stExpander"] details{background:var(--surface);border:1px solid var(--border)!important;border-radius:12px!important}
 [data-testid="stAlert"]{border-radius:12px!important}
-/* Dark styling for expander headers, alerts, code boxes and link buttons (doesn't rely on config.toml) */
-[data-testid="stExpander"] summary{background:var(--surface)!important;color:var(--text)!important}
-[data-testid="stExpander"] summary:hover{background:var(--surface-2)!important}
-[data-testid="stExpander"] summary *{color:var(--text)!important}
-[data-testid="stAlertContainer"]{background:rgba(124,131,255,.10)!important;border:1px solid rgba(124,131,255,.3)!important;border-radius:12px!important}
-[data-testid="stAlertContentSuccess"],[data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]){background:rgba(52,211,153,.10)!important;border-color:rgba(52,211,153,.35)!important}
-[data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]){background:rgba(251,191,36,.10)!important;border-color:rgba(251,191,36,.35)!important}
-[data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]){background:rgba(248,113,113,.10)!important;border-color:rgba(248,113,113,.35)!important}
-[data-testid="stCode"] pre{background:var(--surface)!important;color:var(--accent-2)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important}
-[data-testid="stCode"] pre *{color:var(--accent-2)!important}
-[data-testid="stCode"] button,[data-testid="stCode"] div:has(> button){background:var(--surface-3)!important;color:var(--text)!important}
-[data-testid="stBaseLinkButton-secondary"]{background:var(--surface-2)!important;color:var(--text)!important;border:1px solid var(--border-strong)!important;border-radius:10px!important;min-height:44px}
-[data-testid="stBaseLinkButton-secondary"] *{color:var(--text)!important}
-[data-testid="stBaseLinkButton-secondary"]:hover{border-color:var(--accent)!important}
-[data-testid="stCheckbox"] label p{font-size:.92rem}
-/* pills + segmented: bigger tap targets */
-[data-testid="stButtonGroup"] button{min-height:38px;border-radius:999px!important}
-/* Selected options (Yes/No, features, etc.) highlight GREEN */
-[data-testid="stButtonGroup"] button[data-selected="true"]{background:rgba(52,211,153,.16)!important;border-color:var(--good)!important;color:var(--good)!important;box-shadow:0 0 0 1px rgba(52,211,153,.35) inset}
-[data-testid="stButtonGroup"] button[data-selected="true"] *{color:var(--good)!important}
-[data-testid="stButtonGroup"] button:not([data-selected="true"]){background:var(--surface)!important;border-color:var(--border-strong)!important;color:var(--text)!important}
-[data-testid="stButtonGroup"] button:not([data-selected="true"]) *{color:var(--text)!important}
-/* Force the dark palette even if a browser/theme setting tries to go light */
-html,body,.stApp{color-scheme:dark}
-.stApp,.stApp p,.stApp label,.stApp li,[data-testid="stMarkdownContainer"]{color:var(--text)}
-input,textarea,[data-baseweb="select"] *{color:var(--text)!important;-webkit-text-fill-color:var(--text)}
-input::placeholder,textarea::placeholder{color:var(--faint)!important;-webkit-text-fill-color:var(--faint)}
-[data-baseweb="popover"] [role="listbox"],[data-baseweb="popover"] ul,[data-baseweb="menu"]{background:var(--surface-2)!important}
-[data-baseweb="popover"] li{color:var(--text)!important}
-[data-baseweb="popover"] li[aria-selected="true"],[data-baseweb="popover"] li:hover{background:var(--surface-3)!important}
-[data-baseweb="calendar"],[data-baseweb="calendar"] *{background-color:var(--surface-2);color:var(--text)}
-/* Ticked checkboxes + switched-on toggles: GREEN (never Streamlit's default red) */
-[data-testid="stCheckbox"] label[data-selected="true"] > div:first-of-type,[data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type{background:var(--good)!important;border-color:var(--good)!important}
-[data-testid="stCheckbox"] label[data-selected="true"] > div:first-of-type svg{color:#0A0E1A!important;stroke:#0A0E1A!important}
-[data-testid="stCheckbox"] label:not([data-selected="true"]):not(:has(input[role="switch"])) > div:first-of-type{background:var(--surface)!important;border-color:var(--border-strong)!important}
-label[data-selected="true"]:has(input[role="switch"]) > div:first-of-type,label:has(input[role="switch"]:checked) > div:first-of-type{background:var(--good)!important;border-color:var(--good)!important}
-label:not([data-selected="true"]):has(input[role="switch"]) > div:first-of-type{background:var(--surface-3)!important}
-/* Dropdown lists (select / multiselect) */
-[data-testid="stSelectboxVirtualDropdown"],[data-testid="stMultiSelectVirtualDropdown"],[role="listbox"]{background:var(--surface-2)!important;color:var(--text)!important}
-[role="option"]{color:var(--text)!important;background:transparent}
-[role="option"]:hover,[role="option"][aria-selected="true"],[role="option"][data-focused="true"]{background:var(--surface-3)!important}
-[data-baseweb="tag"],[data-testid="stMultiSelectTagsContainer"] > span{background:rgba(52,211,153,.16)!important;color:var(--good)!important;border:1px solid rgba(52,211,153,.4)!important}
-[data-baseweb="tag"] *,[data-testid="stMultiSelectTagsContainer"] > span *{color:var(--good)!important;background:transparent!important}
-[data-testid="stMultiSelectTagsContainer"] > span,[data-testid="stMultiSelectTagsContainer"] > span > *:first-child{background-color:rgba(52,211,153,.16)!important;border-radius:8px}
-/* Icons inside inputs (dropdown arrows, +/-, show-password eye) */
-[data-testid="stSelectbox"] svg,[data-testid="stMultiSelect"] svg,[data-testid="stDateInputField"] svg,[data-testid="stTextInputRootElement"] svg{color:var(--muted)!important}
-[data-testid^="stNumberInputStep"]{color:var(--text)!important;background:transparent!important;opacity:.85}
-[data-testid^="stNumberInputStep"]:disabled{opacity:.3}
-[data-testid^="stNumberInputStep"]:not(:disabled):hover{color:var(--text)!important;background:var(--surface-3)!important}
-/* Photo upload box */
-[data-testid="stFileUploaderDropzone"]{background:var(--surface)!important;border:1px dashed var(--border-strong)!important;border-radius:12px!important}
-[data-testid="stFileUploaderDropzone"] button{background:var(--surface-2)!important;color:var(--text)!important;border:1px solid var(--border-strong)!important}
-[data-testid="stFileUploaderDropzone"] *{color:var(--muted)}
-[data-testid="stFileUploaderDropzone"] button *{color:var(--text)!important}
-[data-testid="stFileUploaderFile"] *{color:var(--text)}
-/* Alerts / status box stay readable */
-[data-testid="stAlert"] *{color:var(--text)!important}
-[data-testid="stExpander"] summary *{color:var(--text)!important}
-/* hero */
-.pe-hero{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap;padding:4px 2px 18px;margin-bottom:16px;border-bottom:1px solid var(--border)}
-.pe-eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:.7rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--accent-2);margin-bottom:8px}
+[data-testid="stFileUploaderDropzone"]{background:var(--surface)!important;border:1.5px dashed var(--border-strong)!important;border-radius:12px!important}
+.pe-hero{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap;padding:6px 2px 22px;margin-bottom:18px;border-bottom:1px solid var(--border)}
+.pe-eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:.72rem;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--accent-2);margin-bottom:8px}
 .pe-eyebrow .dot{width:7px;height:7px;border-radius:50%;background:var(--good);box-shadow:0 0 0 4px rgba(52,211,153,.15)}
-.pe-eyebrow .dot.demo{background:var(--warn);box-shadow:0 0 0 4px rgba(251,191,36,.15)}
-.pe-title{font-size:1.85rem;font-weight:800;letter-spacing:-.035em;line-height:1.1;color:var(--text)}
+.pe-eyebrow .dot.off{background:var(--bad);box-shadow:0 0 0 4px rgba(248,113,113,.15)}
+.pe-title{font-size:2.05rem;font-weight:800;letter-spacing:-.035em;line-height:1.1;color:var(--text)}
 .pe-title span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
-.pe-sub{color:var(--muted);font-size:.92rem;margin-top:8px;max-width:560px}
-.pe-stepper{display:flex;align-items:center;gap:4px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:5px;overflow-x:auto;max-width:100%}
-.pe-step{display:flex;align-items:center;gap:7px;padding:6px 12px 6px 6px;border-radius:999px;font-size:.78rem;font-weight:600;color:var(--faint);white-space:nowrap}
-.pe-step .num{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;font-size:.7rem;font-weight:700;border:1px solid var(--border-strong)}
+.pe-sub{color:var(--muted);font-size:.95rem;margin-top:8px;max-width:620px}
+.pe-stepper{display:flex;align-items:center;gap:6px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:6px}
+.pe-step{display:flex;align-items:center;gap:8px;padding:7px 14px 7px 7px;border-radius:999px;font-size:.82rem;font-weight:600;color:var(--faint);white-space:nowrap}
+.pe-step .num{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font-size:.72rem;font-weight:700;border:1px solid var(--border-strong)}
 .pe-step.done{color:var(--muted)}.pe-step.done .num{background:rgba(52,211,153,.14);border-color:rgba(52,211,153,.45);color:var(--good)}
 .pe-step.active{background:var(--surface-3);color:var(--text)}.pe-step.active .num{background:var(--grad);border:none;color:#0A0E1A}
-.pe-step-sep{width:10px;height:1px;background:var(--border-strong);flex-shrink:0}
-.pe-section{display:flex;align-items:center;gap:12px;margin-bottom:14px}
-.pe-section .badge{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-weight:800;font-size:.85rem;border:1px solid rgba(124,131,255,.3);flex-shrink:0}
-.pe-section .t{font-size:1.05rem;font-weight:700;color:var(--text)}.pe-section .s{font-size:.8rem;color:var(--muted);margin-top:2px}
-.pe-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.74rem;font-weight:600;background:var(--surface-3);color:var(--text);border:1px solid var(--border);white-space:nowrap;margin:0 6px 6px 0}
+.pe-step-sep{width:14px;height:1px;background:var(--border-strong)}
+.pe-section{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.pe-section .badge{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);font-weight:800;font-size:.85rem;border:1px solid rgba(124,131,255,.3)}
+.pe-section .t{font-size:1.08rem;font-weight:700;color:var(--text)}.pe-section .s{font-size:.82rem;color:var(--muted);margin-top:2px}
+.pe-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.76rem;font-weight:600;background:var(--surface-3);color:var(--text);border:1px solid var(--border);white-space:nowrap;margin:0 6px 6px 0}
 .pe-chip.accent{background:var(--accent-soft);color:#B9BDFF;border-color:rgba(124,131,255,.3)}
 .pe-chip.good{background:rgba(52,211,153,.12);color:var(--good);border-color:rgba(52,211,153,.3)}
 .pe-chip.warn{background:rgba(251,191,36,.12);color:var(--warn);border-color:rgba(251,191,36,.3)}
 .pe-chip.bad{background:rgba(248,113,113,.12);color:var(--bad);border-color:rgba(248,113,113,.3)}
-.pe-logo{width:40px;height:40px;border-radius:12px;background:var(--grad);display:grid;place-items:center;color:#0A0E1A;box-shadow:0 10px 24px -10px rgba(124,131,255,.9);flex-shrink:0}
-.pe-login-head{text-align:center;margin:7vh 0 22px}.pe-login-head .pe-logo{width:54px;height:54px;margin:0 auto 16px;border-radius:16px}
+.pe-logo{width:40px;height:40px;border-radius:12px;background:var(--grad);display:grid;place-items:center;color:#0A0E1A;box-shadow:0 10px 24px -10px rgba(124,131,255,.9)}
+.pe-login-head{text-align:center;margin:8vh 0 22px}.pe-login-head .pe-logo{width:54px;height:54px;margin:0 auto 16px;border-radius:16px}
 .pe-login-head .t{font-size:1.6rem;font-weight:800;letter-spacing:-.03em;color:var(--text)}.pe-login-head .s{color:var(--muted);font-size:.92rem;margin-top:6px}
-.pe-brand{display:flex;align-items:center;gap:10px}.pe-brand .n{font-weight:800;color:var(--text);letter-spacing:-.02em}.pe-brand .u{font-size:.78rem;color:var(--muted)}
-.job-time{font-size:.8rem;font-weight:700;color:var(--accent-2);letter-spacing:.02em}
-.job-title{font-size:1.08rem;font-weight:700;color:var(--text);margin:4px 0 2px}
-.job-cust{font-size:.9rem;color:var(--muted);margin-bottom:6px}
-.job-addr{display:flex;width:fit-content;max-width:100%;align-items:flex-start;gap:6px;font-size:.88rem;color:var(--accent-2)!important;text-decoration:none!important;margin:2px 0 10px;line-height:1.35}
-.job-addr svg{flex-shrink:0;margin-top:2px}.job-addr:hover span{text-decoration:underline}
-.pe-note{background:rgba(56,214,245,.07);border:1px solid rgba(56,214,245,.25);border-radius:12px;padding:12px 14px;color:var(--text);font-size:.9rem;margin-bottom:14px}
-.pe-note b{color:var(--accent-2);font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;display:block;margin-bottom:4px}
-.pe-empty{text-align:center;padding:26px 10px 8px}
-.pe-empty .ic{width:52px;height:52px;border-radius:14px;margin:0 auto 12px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent)}
-.pe-empty .t{font-weight:700;color:var(--text);font-size:1.05rem}
-.pe-empty ol{display:inline-block;text-align:left;color:var(--muted);font-size:.88rem;margin-top:10px}
-.pe-step-row{display:flex;align-items:flex-start;gap:12px;padding:10px 0;border-bottom:1px solid var(--border)}
-.pe-step-row .ico{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;font-size:.8rem;font-weight:800;flex-shrink:0}
-.pe-step-row .ico.ok{background:rgba(52,211,153,.15);color:var(--good)}.pe-step-row .ico.fail{background:rgba(248,113,113,.15);color:var(--bad)}.pe-step-row .ico.skip{background:var(--surface-3);color:var(--muted)}
-.pe-step-row .l{font-weight:600;color:var(--text);font-size:.92rem}.pe-step-row .d{color:var(--muted);font-size:.8rem;margin-top:2px}
-.pe-dayhead{font-size:.74rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--accent-2);margin:14px 2px 8px}
-.pe-siglabel{font-size:.74rem;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:6px 0 6px}
-[data-testid="stCheckbox"] [data-testid="stWidgetLabel"] p,[data-testid="stToggle"] [data-testid="stWidgetLabel"] p,.stCheckbox [data-testid="stWidgetLabel"] p{text-transform:none!important;letter-spacing:0!important;font-size:.92rem!important;font-weight:500!important;color:var(--text)!important}
-.st-key-topbar{justify-content:space-between;margin-bottom:6px}.st-key-topbar .stButton button{min-height:38px}
-@media (max-width:640px){.pe-step:not(.active) .lb{display:none}.pe-step:not(.active){padding:5px}.pe-stepper{width:fit-content}}
-@media (max-width:640px){.pe-title{font-size:1.5rem}.block-container{padding-left:12px!important;padding-right:12px!important}[class*="st-key-card-"]{padding:16px 14px 12px}}
+.pe-kpi{background:var(--surface);border:1px solid var(--border);border-top:2px solid var(--accent);border-radius:14px;padding:14px 16px}
+.pe-kpi .l{font-size:.68rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.pe-kpi{display:flex;justify-content:space-between;align-items:center}.pe-kpi .v{margin-top:0!important;font-size:1.35rem;font-weight:800;letter-spacing:-.03em;color:var(--text);margin-top:4px}
+.pe-brand{display:flex;align-items:center;gap:12px;margin:4px 0 18px}.pe-brand .n{font-weight:800;color:var(--text);font-size:1.02rem}.pe-brand .tg{font-size:.76rem;color:var(--muted)}
+.pe-status{display:flex;align-items:center;justify-content:space-between;font-size:.82rem;color:var(--muted);padding:7px 0;border-bottom:1px solid var(--border)}
+.pe-status b{color:var(--text);font-weight:600;display:flex;align-items:center;gap:7px}.pe-status .d{width:7px;height:7px;border-radius:50%;background:var(--good)}.pe-status .d.off{background:var(--bad)}
+.pe-empty{display:flex;gap:16px;align-items:flex-start;padding:8px 2px}
+.pe-empty .ic{width:46px;height:46px;border-radius:12px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;flex-shrink:0}
+.pe-empty .t{font-weight:700;color:var(--text);margin-bottom:6px}.pe-empty ol{margin:0;padding-left:18px;color:var(--muted);font-size:.88rem;line-height:1.7}
+.pe-settings{width:100%;border-collapse:collapse;font-size:.86rem}
+.pe-settings td{padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+.pe-settings td:first-child{color:var(--muted);width:38%;font-weight:600}
+.pe-settings code{background:var(--surface-3);color:#C9CCFF;padding:2px 7px;border-radius:6px;font-size:.82rem;word-break:break-all}
+.pe-note{font-size:.82rem;color:var(--muted);margin-top:10px}
 """
+st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
 
-ICON_TOOL = ('<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
-             'stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0'
-             'l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>')
-ICON_PIN = ('<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
-            'stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>'
-            '<circle cx="12" cy="10" r="3"/></svg>')
-ICON_CAL = ('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
-            'stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/>'
-            '<line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>')
+ICON_BOOK = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><line x1="9" y1="7" x2="16" y2="7"/><line x1="9" y1="11" x2="14" y2="11"/></svg>'
+ICON_UPLOAD = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>'
+ICON_USERS = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>'
 
 
 def esc(v):
@@ -533,2553 +128,2773 @@ def section_header(num, title, subtitle=""):
                 + (f'<div class="s">{esc(subtitle)}</div>' if subtitle else "") + "</div></div>")
 
 
-FULL = {"width": "stretch"}
-
-st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
-
-# =====================================================================
-#  SIGNATURE PAD (custom component – works with finger or mouse)
-# =====================================================================
-SIG_JS = r"""
-export default function(component) {
-  const { parentElement, data, setStateValue } = component;
-  let root = parentElement.querySelector('.sig');
-  if (root) { root._set = setStateValue; return; }
-  root = document.createElement('div');
-  root.className = 'sig';
-  root._set = setStateValue;
-  root.innerHTML = '<canvas></canvas><div class="bar"><span class="hint">Sign above with a finger or mouse</span><button type="button">Clear</button></div>';
-  parentElement.appendChild(root);
-  const canvas = root.querySelector('canvas');
-  const ctx = canvas.getContext('2d');
-  const H = 170;
-  let drawing = false, last = null, inked = false;
-  const dpr = () => window.devicePixelRatio || 1;
-  function paintBg() { ctx.save(); ctx.setTransform(1,0,0,1,0,0); ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,canvas.width,canvas.height); ctx.restore(); }
-  function pen() { ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#0A0E1A'; ctx.fillStyle = '#0A0E1A'; }
-  function drawUrl(url) {
-    if (!url) return;
-    const img = new Image();
-    img.onload = () => { ctx.drawImage(img, 0, 0, canvas.width / dpr(), canvas.height / dpr()); inked = true; root.classList.add('inked'); };
-    img.src = url;
-  }
-  function size() {
-    const w = Math.max(220, Math.floor(root.clientWidth || 300));
-    if (canvas._w === w) return;
-    const snap = inked ? exportPng() : ((data && data.initial) || '');
-    canvas._w = w;
-    const r = dpr();
-    canvas.width = w * r; canvas.height = H * r;
-    canvas.style.width = w + 'px'; canvas.style.height = H + 'px';
-    ctx.setTransform(r,0,0,r,0,0); paintBg(); pen(); drawUrl(snap);
-  }
-  function exportPng() {
-    const out = document.createElement('canvas');
-    const ow = 600, oh = Math.round(600 * H / (canvas.width / dpr()));
-    out.width = ow; out.height = oh;
-    const o = out.getContext('2d');
-    o.fillStyle = '#fff'; o.fillRect(0,0,ow,oh); o.drawImage(canvas, 0, 0, ow, oh);
-    return out.toDataURL('image/png');
-  }
-  function pos(e) { const b = canvas.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; }
-  canvas.addEventListener('pointerdown', (e) => {
-    drawing = true; canvas.setPointerCapture(e.pointerId); last = pos(e);
-    pen(); ctx.beginPath(); ctx.arc(last.x, last.y, 1.1, 0, Math.PI * 2); ctx.fill(); e.preventDefault();
-  });
-  canvas.addEventListener('pointermove', (e) => {
-    if (!drawing) return;
-    const p = pos(e); pen(); ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke(); last = p; inked = true;
-  });
-  const finish = () => { if (!drawing) return; drawing = false; inked = true; root.classList.add('inked'); root._set('png', exportPng()); };
-  canvas.addEventListener('pointerup', finish);
-  canvas.addEventListener('pointercancel', finish);
-  root.querySelector('button').addEventListener('click', () => { paintBg(); inked = false; root.classList.remove('inked'); root._set('png', ''); });
-  if (window.ResizeObserver) { new ResizeObserver(size).observe(root); }
-  size();
-}
-"""
-SIG_CSS = """
-.sig{width:100%}
-.sig canvas{display:block;border-radius:12px;border:1.5px dashed #5E6A82;background:#fff;touch-action:none;cursor:crosshair}
-.sig.inked canvas{border-style:solid;border-color:#7C83FF}
-.sig .bar{display:flex;justify-content:space-between;align-items:center;margin-top:6px;font:12px Inter,system-ui,sans-serif;color:#8C98B0}
-.sig button{background:#161F33;color:#E7EAF3;border:1px solid rgba(148,163,184,.26);border-radius:8px;padding:7px 16px;font:600 13px Inter,system-ui,sans-serif;cursor:pointer}
-"""
-_SIG = st.components.v2.component("sy_signature_pad", js=SIG_JS, css=SIG_CSS)
+def empty_state(icon, title, steps):
+    items = "".join(f"<li>{esc(s)}</li>" for s in steps)
+    render_html(f'<div class="pe-empty"><div class="ic">{icon}</div><div><div class="t">{esc(title)}</div><ol>{items}</ol></div></div>')
 
 
-# =====================================================================
-#  SESSION STATE + FORM HELPERS
-# =====================================================================
-ss = st.session_state
-ss.setdefault("screen", "jobs")
-ss.setdefault("F", {})
-ss.setdefault("job", None)
-ss.setdefault("nonce", uuid.uuid4().hex[:6])
-ss.setdefault("result", None)
-F = ss.F
-
-
-def wkey(n):
-    return f"w_{ss.nonce}_{n}"
-
-
-def building():
-    """True on a stage-1 (remote build) sheet."""
-    return (ss.get("job") or {}).get("kind") == "build"
-
-
-def txt(n, label, placeholder="", **kw):
-    F[n] = st.text_input(label, value=F.get(n) or "", key=wkey(n), placeholder=placeholder, **kw)
-    return F[n]
-
-
-def area(n, label, placeholder="", height=110, save=False):
-    F[n] = st.text_area(label, value=F.get(n) or "", key=wkey(n), placeholder=placeholder, height=height)
-    if save:
-        # On phones/tablets a text box only saves when you tap away from it — this button does that
-        # (tapping it takes the focus off the box), then confirms it's stored.
-        c1, c2 = st.columns([1, 1.6], vertical_alignment="center")
-        with c1:
-            if st.button("Save notes", key=wkey(f"save_{n}"), icon=":material/save:", **FULL):
-                ss[f"_saved_{n}"] = F[n]
-                save_draft()
-        with c2:
-            saved = ss.get(f"_saved_{n}")
-            if F[n].strip() and saved is not None and saved == F[n]:
-                st.markdown(":green[✓ Saved]")
-            elif F[n].strip() and saved is not None:
-                st.caption("Changed since last save")
-    return F[n]
-
-
-def num(n, label):
-    cur = F.get(n)
-    F[n] = st.number_input(label, min_value=0, step=1, value=int(cur) if cur not in (None, "") else 0, key=wkey(n))
-    return F[n]
-
-
-def pick(n, label, options, allow_new=True, placeholder="Choose or type…"):
-    opts = list(options)
-    cur = F.get(n)
-    if cur and cur not in opts:
-        opts.append(cur)
-    F[n] = st.selectbox(label, opts, index=opts.index(cur) if cur in opts else None, key=wkey(n),
-                        placeholder=placeholder, accept_new_options=allow_new)
-    return F[n]
-
-
-def multi(n, label, options):
-    cur = [x for x in (F.get(n) or []) if x in options]
-    F[n] = st.pills(label, options, selection_mode="multi", default=cur, key=wkey(n)) or []
-    return F[n]
-
-
-def multi_select(n, label, options):
-    opts = list(options) + [x for x in (F.get(n) or []) if x not in options]
-    F[n] = st.multiselect(label, opts, default=F.get(n) or [], key=wkey(n),
-                          placeholder="Choose or type…", accept_new_options=True)
-    return F[n]
-
-
-def one(n, label, options):
-    cur = F.get(n) if F.get(n) in options else None
-    F[n] = st.segmented_control(label, options, default=cur, key=wkey(n))
-    return F[n]
-
-
-def tm(n, label):
-    cur = F.get(n)
-    val = datetime.strptime(cur, "%H:%M").time() if cur else None
-    v = st.time_input(label, value=val, key=wkey(n), step=300)
-    F[n] = v.strftime("%H:%M") if v else ""
-    return F[n]
-
-
-def chk(n, label, default=False, **kw):
-    F[n] = st.checkbox(label, value=F.get(n, default), key=wkey(n), **kw)
-    return F[n]
-
-
-def _package_chosen(sx=""):
-    """Package picked in the dropdown (sx = which broadband line)."""
-    apply_package(ss.F, ss.get(wkey("package" + sx)) or "", sx)
-
-
-def apply_package(F, pkg, sx=""):
-    """Fill in broadband type, provider and expected speeds from a package name (e.g. 'FTTP 80/20')."""
-    F["package" + sx] = pkg
-    up = pkg.upper()
-    if up.startswith("FTTP"):
-        F["bb_type" + sx] = "Full Fibre (FTTP)"
-    elif up.startswith("SOGEA"):
-        F["bb_type" + sx] = "SoGEA"
-    elif up.startswith("FTTC"):
-        F["bb_type" + sx] = "Fibre to cabinet (FTTC)"
-    elif "LEASED" in up or "ETHERNET" in up:
-        F["bb_type" + sx] = "Ethernet leased line"
-    m = re.search(r"(\d+)\s*/\s*(\d+)", pkg)
-    if m:
-        F["exp_down" + sx], F["exp_up" + sx] = int(m.group(1)), int(m.group(2))
-    if pkg in BB_PACKAGES and not F.get("provider" + sx):
-        F["provider" + sx] = "SY"
-    for k in ("bb_type", "exp_down", "exp_up", "provider"):
-        ss.pop(wkey(k + sx), None)  # redraw those boxes with the new values
-
-
-# ---------------------------------------------------------------- quote JSON import
-_PC_RE = re.compile(r"\b([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\b", re.I)
-_QUOTE_IGNORE = ("q_bank_name", "q_acc_holder", "q_acc_no", "q_sort_code")  # never read bank details
-
-
-def _qty(v):
+def _full_width():
     try:
-        return int(float(v or 0))
+        if "width" in inspect.signature(st.button).parameters:
+            return {"width": "stretch"}
     except (TypeError, ValueError):
-        return 0
+        pass
+    return {"use_container_width": True}
 
 
-def _make_of(models):
-    """Grandstream / Yealink / Mix / Other from the handset names sold."""
-    makes = {("Grandstream" if "grandstream" in m.lower() else "Yealink" if "yealink" in m.lower() else "Other")
-             for m in models}
-    if not makes:
-        return ""
-    return makes.pop() if len(makes) == 1 else "Mix"
+FULL_WIDTH = _full_width()
 
 
-def read_quote(raw: bytes):
-    """Quotation-tool JSON -> (fields for the job sheet, kit summary text, company name)."""
-    snap = json.loads(raw.decode("utf-8-sig"))
-    if not isinstance(snap, dict) or not any(k.startswith("q_") for k in snap):
-        raise ValueError("That doesn't look like a quote saved from the quotation tool.")
-    snap = {k: v for k, v in snap.items() if k not in _QUOTE_IGNORE}
-    g = lambda k: str(snap.get(k) or "").strip()
-
-    def picked(prefix):
-        return {k[len(prefix):]: _qty(v) for k, v in snap.items() if k.startswith(prefix) and _qty(v) > 0}
-
-    desk, cord, heads, other = picked("desk_"), picked("cord_"), picked("hs_"), picked("oth_")
-    routers, switches = picked("rt_qty_"), picked("sw_qty_")
-    soft = _qty(snap.get("standalone_softphones_key"))
-    cord_handsets = {n: q for n, q in cord.items() if not re.search(r"base|repeater", n, re.I)}
-    n_handsets = sum(desk.values()) + sum(cord_handsets.values())
-
-    sw = []
-    if snap.get("q_sw_studio"):
-        sw.append("SY Comms Studio")
-    if _qty(snap.get("q_sw_ctd")):
-        sw.append(f"Click to Dial ×{_qty(snap.get('q_sw_ctd'))}")
-    if _qty(snap.get("q_sw_wb")):
-        sw.append(f"Call Recording Dashboard ×{_qty(snap.get('q_sw_wb'))}")
-    if soft:
-        sw.append(f"Softphone / mobile app users ×{soft}")
-
-    addr_raw = g("q_address")
-    pc = _PC_RE.search(addr_raw)
-    postcode = f"{pc.group(1)} {pc.group(2)}".upper() if pc else ""
-    lines = [l.strip(" ,") for l in addr_raw.replace("\r", "").split("\n") if l.strip(" ,")]
-    if postcode:
-        lines = [_PC_RE.sub("", l).strip(" ,") for l in lines]
-    address = ", ".join(l for l in lines if l)
-
-    contact = g("q_contact").split(" - ")[0].strip()
-    bb_prov = g("q_bb_provider")
-    has_bb = bool(bb_prov) and not bb_prov.lower().startswith("none")
-    has_phones = bool(n_handsets or soft)
-
-    f = {
-        "customer_name": g("q_comp_name"), "contact_name": contact, "cust_sign_name": contact,
-        "contact_phone": g("q_phone"), "contact_email": g("q_dir_email") or g("q_bill_email"),
-        "address": address, "postcode": postcode, "visit_type": "New installation",
-        "covered": [c for c, on in (("Phone system", has_phones), ("Broadband & network", has_bb)) if on],
-    }
-    if has_phones:
-        f.update({
-            "platform": QUOTE_PLATFORM,
-            "handset_models": _make_of(list(desk) + list(cord)),
-            "handsets_required": n_handsets,
-            "handset_types": [t for t, on in (("Desk phone", bool(desk)), ("DECT", bool(cord_handsets)),
-                                               ("Softphone", bool(soft))) if on],
-            "users_number": n_handsets + soft,
-        })
-        # Map what was sold onto the engineer's software buttons
-        cats = []
-        if soft:
-            cats.append("Mobile softphone")
-        if _qty(snap.get("q_sw_wb")):
-            cats.append("Call recording portal")
-        if any(k.startswith("cs_") and v is True for k, v in snap.items()):
-            cats.append("Call Scope")
-        if _qty(snap.get("wallboard_users_key")) or snap.get("q_wallboard"):
-            cats.append("Wallboard")
-        f["software_included"] = "Yes" if (sw or cats) else "No"
-        if cats:
-            qty = {"Mobile softphone": soft, "Call recording portal": _qty(snap.get("q_sw_wb")),
-                   "Call Scope": 1, "Wallboard": _qty(snap.get("wallboard_users_key")) or 1}
-            f["software_items"] = cats
-            for c in cats:
-                f[_sw_key(c)] = max(1, qty.get(c) or 1)
-        if any(k.startswith("cs_") and v is True for k, v in snap.items()):
-            f["features"] = ["Call Scope"]
-    if has_bb:
-        f["provider"] = bb_prov
-        f["_package"] = g("q_bb_package")
-        if routers:
-            f["router"] = next(iter(routers))
-        elif snap.get("router_mode", "Auto-select") == "Auto-select":
-            f["router"] = "Draytek Vigor 2927 (FTTP/SoGEA)"
-
-    def kit(label, d):
-        return f"{label}: " + ", ".join(f"{q} × {n}" for n, q in d.items()) if d else ""
-    summary = [x for x in (
-        kit("Desk phones", desk), kit("DECT / cordless", cord),
-        f"Softphone / mobile app users: {soft}" if soft else "",
-        kit("Headsets", heads), kit("Other hardware", other),
-        kit("Router", routers) or (f"Router: {f['router']} (auto-selected)" if f.get("router") else ""),
-        kit("Switches", switches),
-        f"Broadband: {bb_prov} – {g('q_bb_package')}" if has_bb else "",
-        f"Software: {', '.join(sw)}" if sw else "",
-        f"Install: {g('q_install_type')}" + (f", {g('q_install_days')} day(s)" if g("q_install_days") else "") if g("q_install_type") else "",
-        f"Sites: {g('q_num_sites')}" if _qty(snap.get("q_num_sites")) > 1 else "",
-        f"Sold by: {g('q_rep_name')}" if g("q_rep_name") else "",
-    ) if x]
-    return f, "\n".join(summary), g("q_comp_name")
+def columns(spec, **kw):
+    try:
+        return st.columns(spec, vertical_alignment="bottom", **kw)
+    except TypeError:
+        return st.columns(spec, **kw)
 
 
-def apply_quote(fields, summary, overwrite_customer):
-    """Put quote details onto the open sheet. Customer boxes are only filled when empty
-    (Zoho stays in charge of those) unless this is a brand-new sheet started from the quote."""
-    F = ss.F  # the sheet that's open now (may have just been created)
-    cust_keys = {"customer_name", "contact_name", "cust_sign_name", "contact_phone", "contact_email", "address", "postcode"}
-    for k, v in fields.items():
-        if k.startswith("_") or v in (None, "", []):
-            continue
-        if k in cust_keys and not overwrite_customer and (F.get(k) or "").strip():
-            continue
-        if k == "covered":
-            v = list(dict.fromkeys((F.get("covered") or []) + v))
-        F[k] = v
-        ss.pop(wkey(k), None)
-    if fields.get("_package"):
-        apply_package(F, fields["_package"])
-        ss.pop(wkey("package"), None)
-    if summary:
-        ss.job["notes"] = ((ss.job.get("notes") or "").strip() + "\n\nFrom the quote:\n" + summary).strip()
-    F["_quote_loaded"] = True
-    ss.nonce = uuid.uuid4().hex[:6]  # redraw every box from the updated sheet
+def show_df(df, **kw):
+    try:
+        st.dataframe(df, width="stretch", hide_index=True, **kw)
+    except TypeError:
+        st.dataframe(df, use_container_width=True, hide_index=True, **kw)
 
 
-def _sw_key(item):
-    return "sw_q_" + re.sub(r"[^a-z0-9]+", "_", item.lower()).strip("_")
+def hero(target, eyebrow, title, accent, sub, steps=None, online=True):
+    stepper = ""
+    if steps:
+        parts = []
+        for i, (label, state) in enumerate(steps, 1):
+            num = "✓" if state == "done" else str(i)
+            parts.append(f'<div class="pe-step {state}"><div class="num">{num}</div>{esc(label)}</div>')
+        stepper = '<div class="pe-stepper">' + '<div class="pe-step-sep"></div>'.join(parts) + "</div>"
+    dot = "dot" if online else "dot off"
+    render_html(f'<div class="pe-hero"><div><div class="pe-eyebrow"><span class="{dot}"></span>{esc(eyebrow)}</div>'
+                f'<div class="pe-title">{esc(title)} <span>{esc(accent)}</span></div><div class="pe-sub">{esc(sub)}</div></div>'
+                f'{stepper}</div>', target)
 
 
-def software_summary(F):
-    """'6 × Mobile softphone, 1 × Call Scope' and the total licence count."""
-    parts, total = [], 0
-    for it in F.get("software_items") or []:
-        q = int(F.get(_sw_key(it)) or 0)
-        if q:
-            parts.append(f"{q} × {it}")
-            total += q
-    return ", ".join(parts), total
+# ============================================================ config
+def cfg(section, key, default=None):
+    try:
+        return st.secrets[section][key]
+    except (KeyError, FileNotFoundError, AttributeError):
+        return default
+    except Exception:
+        return default
 
 
-def software_picker():
-    # sheets saved before multi-select: carry the single choice across
-    if not F.get("software_items") and F.get("software_name") in SOFTWARE:
-        F["software_items"] = [F["software_name"]]
-        F.setdefault(_sw_key(F["software_name"]), F.get("licence_count") or 1)
-    items = multi("software_items", "Software / application — tap all that apply", SOFTWARE)
-    if items:
-        cols = st.columns(2)
-        for i, it in enumerate(items):
-            k = _sw_key(it)
-            if not F.get(k):
-                F[k] = 1  # newly ticked: start at 1
-            with cols[i % 2]:
-                num(k, f"{it} — quantity")
-    summary, total = software_summary(F)
-    F["software_name"], F["licence_count"] = summary, total
-    if total:
-        st.caption(f"Licence / seat count: **{total}**  ·  {summary}")
+BRAND = cfg("app", "brand", "SY Comms")
+
+DEFAULT_BRANDS = {
+    "sycomms": {"name": "SY Comms", "email": "support@sycomms.co.uk", "phone": "01743 667419"},
+    "syplus": {"name": "SY Plus", "email": "hello@syplus.co.uk", "phone": "0333 360 8280"},
+    "swcomms": {"name": "SW Telecoms", "email": "support@southwalestelecoms.co.uk", "phone": "01792 004407"},
+}
 
 
-# ---------------------------------------------------------------- broadband lines
-BB_KEYS = ["bb_site", "package", "bb_type", "bb_type_other", "provider", "exp_down", "exp_up", "meas_down",
-           "meas_up", "router", "router_serial", "wan_details", "ssid", "wifi_pw", "wifi_bands", "guest_wifi",
-           "guest_ssid", "guest_pw", "network_checks", "coverage_checked", "pw_handover"]
+# ------------------------------------------------------------ data store (phone systems / customers / staff)
+def store_settings() -> dict:
+    try:
+        return dict(st.secrets.get("store", {}))
+    except Exception:
+        return {}
 
 
-def bb_sx(i):
-    """Key suffix for broadband line i: line 1 uses the plain keys (so older sheets and quotes still work)."""
-    return "" if i == 0 else f"__{i + 1}"
-
-
-def bb_lines(F):
-    """Every broadband line as its own dict with plain keys (for the PDF and the Zoho note)."""
-    out = []
-    for i in range(max(1, int(F.get("bb_count") or 1))):
-        sx = bb_sx(i)
-        out.append({k: F.get(k + sx) for k in BB_KEYS} | {"line_no": i + 1})
-    return out
-
-
-def broadband_line(i, count, n):
-    sx = bb_sx(i)
-    with st.container(key=f"card-s4-{i}"):
-        head = "Broadband & network" if count == 1 else f"Broadband & network — line {i + 1}"
-        section_header(f"{n:02d}" if i == 0 else f"{n:02d}.{i + 1}", head,
-                       "" if count == 1 else (F.get("bb_site" + sx) or ""))
-        if count > 1:
-            txt("bb_site" + sx, "Site / location", placeholder="e.g. Main office, Unit 4, Warehouse")
-        # Package first — picking one fills in type, provider and expected speeds
-        opts = list(BB_PACKAGES)
-        cur = F.get("package" + sx)
-        if cur and cur not in opts:
-            opts.append(cur)
-        F["package" + sx] = st.selectbox(
-            "Broadband package (from the pricebook)", opts, index=opts.index(cur) if cur in opts else None,
-            key=wkey("package" + sx), placeholder="Choose the package, or type another",
-            accept_new_options=True, on_change=_package_chosen, args=(sx,))
-        one("bb_type" + sx, "Broadband type", BB_TYPES)
-        if F.get("bb_type" + sx) == "Other":
-            txt("bb_type_other" + sx, "Other broadband type")
-        pick("provider" + sx, "Provider", PROVIDERS)
-        if building():
-            c1, c2 = st.columns(2)
-            with c1:
-                num("exp_down" + sx, "Expected ↓ Mbps")
-            with c2:
-                num("exp_up" + sx, "Expected ↑ Mbps")
-        else:
-            st.caption("Expected speeds fill in from the package — run a speed test and enter what you measured.")
-            c1, c2, c3, c4 = st.columns(4)
-            with c1:
-                num("exp_down" + sx, "Expected ↓ Mbps")
-            with c2:
-                num("exp_up" + sx, "Expected ↑ Mbps")
-            with c3:
-                num("meas_down" + sx, "Measured ↓ Mbps")
-            with c4:
-                num("meas_up" + sx, "Measured ↑ Mbps")
-        ed, md = F.get("exp_down" + sx), F.get("meas_down" + sx)
-        if ed and md:
-            pct = round(100 * md / ed)
-            up_txt = ""
-            eu, mu = F.get("exp_up" + sx), F.get("meas_up" + sx)
-            if eu and mu:
-                up_txt = f" · upload {round(100 * mu / eu)}% of expected"
-            render_html(chip(f"Download {pct}% of expected{up_txt}", "good" if pct >= 80 else "warn"))
-        c1, c2 = st.columns(2)
-        with c1:
-            pick("router" + sx, "Router make / model", ROUTERS)
-        with c2:
-            txt("router_serial" + sx, "Router serial number")
-        txt("wan_details" + sx, "WAN / ONT details", placeholder="e.g. ONT serial, PPPoE username, static IP")
-        c1, c2 = st.columns(2)
-        with c1:
-            txt("ssid" + sx, "Wi-Fi SSID / network name")
-        with c2:
-            txt("wifi_pw" + sx, "Wi-Fi password", type="password")
-        one("wifi_bands" + sx, "Wi-Fi band(s)", ["2.4 GHz", "5 GHz", "Both"])
-        one("guest_wifi" + sx, "Guest Wi-Fi enabled?", ["Yes", "No", "N/A"])
-        if F.get("guest_wifi" + sx) == "Yes":
-            c1, c2 = st.columns(2)
-            with c1:
-                txt("guest_ssid" + sx, "Guest SSID")
-            with c2:
-                txt("guest_pw" + sx, "Guest password", type="password")
-        if building():
-            st.caption("Wi-Fi details are saved with the build so the installer has them on site.")
-        else:
-            multi("network_checks" + sx, "Network checks", NETWORK_CHECKS)
-            c1, c2 = st.columns(2)
-            with c1:
-                one("coverage_checked" + sx, "Wi-Fi coverage / signal checked", ["Yes", "No"])
-            with c2:
-                one("pw_handover" + sx, "Password handed over securely", ["Yes", "No"])
-        if i > 0 and i == count - 1:
-            if st.button(f"Remove line {i + 1}", icon=":material/delete:", key=wkey(f"bb_remove_{i}")):
-                for k in BB_KEYS:
-                    F.pop(k + sx, None)
-                    ss.pop(wkey(k + sx), None)
-                F["bb_count"] = count - 1
-                st.rerun()
-
-
-def set_now(n):
-    F[n] = datetime.now(UK).strftime("%H:%M")
-    ss.pop(wkey(n), None)
-
-
-def signature(n, label):
-    render_html(f'<div class="pe-siglabel">{esc(label)}</div>')
-    res = _SIG(key=wkey(f"sig_{n}"), data={"initial": F.get(n) or ""}, on_png_change=lambda: None)
-    v = res.get("png") if res is not None else None
-    if v is not None:
-        F[n] = v
-
-
-# =====================================================================
-#  STORAGE (drafts + finished sheets) — best-effort, on the app server
-# =====================================================================
-def _safe(s):
-    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(s))[:80]
-
-
-def draft_path(job):
-    return DRAFTS / f"{_safe(job['id'])}.json"
-
-
-def save_draft():
-    job = ss.job
-    if not job:
-        return
-    blob = json.dumps({"F": F, "job": job}, default=str)
-    h = hashlib.md5(blob.encode()).hexdigest()
-    if ss.get("_draft_hash") != h:
-        try:
-            draft_path(job).write_text(blob)
-            ss["_draft_hash"] = h
-        except OSError:
-            pass
-
-
-def load_draft(job):
-    p = draft_path(job)
-    if p.exists():
-        try:
-            return json.loads(p.read_text()).get("F")
-        except Exception:
-            return None
+@st.cache_resource(show_spinner=False)
+def _make_store(kind, token, repo, key, path, branch, local_path):
+    if kind == "github":
+        return GitHubStore(token, repo, key, path=path, branch=branch)
+    if kind == "local":
+        return LocalStore(local_path, key)
     return None
 
 
-def history(engineer_name, days=7):
-    out = []
-    cutoff = date.today() - timedelta(days=days)
-    for p in sorted(HISTORY.glob("*.json"), reverse=True):
-        try:
-            rec = json.loads(p.read_text())
-        except Exception:
-            continue
-        if rec.get("engineer") == engineer_name and rec.get("visit_date", "") >= cutoff.isoformat():
-            out.append(rec)
+def get_store():
+    s = store_settings()
+    if s.get("github_token") and s.get("repo"):
+        args = ("github", s["github_token"], s["repo"], s.get("key"), s.get("path", "phonebook-data.json"), s.get("branch", "main"), None)
+    elif s.get("local_path"):
+        args = ("local", None, None, s.get("key"), None, None, s["local_path"])
+    else:
+        return None
+    stor = _make_store(*args)
+    # a store object cached by an older version of the app lacks newer functions – rebuild it
+    if stor is not None and not hasattr(stor, "put_file"):
+        _make_store.clear()
+        stor = _make_store(*args)
+    return stor
+    return None
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _load_store(gen):
+    stor = get_store()
+    if not stor:
+        return {"pbx": {}, "tenants": {}, "staff": {}}, ""
+    try:
+        return stor.load(), ""
+    except Exception as e:
+        return {"pbx": {}, "tenants": {}, "staff": {}}, str(e)
+
+
+def store_data():
+    return _load_store(st.session_state.get("store_gen", 0) + _global_gen())
+
+
+@st.cache_resource
+def _gen_box():
+    return {"n": 0}
+
+
+def _global_gen():
+    return _gen_box()["n"]
+
+
+def save(change, message):
+    """Apply change(data) to the data store and refresh everyone's view."""
+    stor = get_store()
+    if not stor:
+        raise StoreError("No data store set up yet – see the How to tab")
+    who = st.session_state.get("who", "admin")
+    stor.update(change, f"{message} (by {who})")
+    _gen_box()["n"] += 1
+    _load_store.clear()
+
+
+def _secrets_section(name) -> dict:
+    try:
+        return {str(k): dict(v) for k, v in st.secrets.get(name, {}).items()}
+    except Exception:
+        return {}
+
+
+def tenants() -> dict:
+    out = {k: {**v, "_src": "secrets"} for k, v in _secrets_section("tenants").items()}
+    out.update({k: {**v, "_src": "store"} for k, v in store_data()[0].get("tenants", {}).items()})
     return out
 
 
-def done_job_ids(after=0.0, only_ok=False):
-    """IDs of jobs with a job sheet sent (only those sent after `after`, a unix time, if given;
-    with only_ok, only sends where nothing failed)."""
-    ids = set()
-    for p in HISTORY.glob("*.json"):
+def staff() -> dict:
+    return store_data()[0].get("staff", {})
+
+
+def brands() -> dict:
+    out = {k: dict(v) for k, v in DEFAULT_BRANDS.items()}
+    for k, v in (store_data()[0].get("brands") or {}).items():
+        out.setdefault(k, {}).update(v)
+    return out
+
+
+def brand_of(slug: str | None = None, key: str | None = None) -> dict:
+    """The brand a customer sees (falls back to SY Comms)."""
+    bs = brands()
+    if slug:
+        key = tenants().get(slug, {}).get("brand") or key
+    return {"key": key if key in bs else "sycomms", **bs.get(key if key in bs else "sycomms", DEFAULT_BRANDS["sycomms"])}
+
+
+def support_line(b: dict) -> str:
+    return " · ".join(x for x in (b.get("email"), b.get("phone")) if x)
+
+
+APP_URL = "https://phonebook-manager-wuw8fyefcptrytymdob7ir.streamlit.app/"
+
+
+def app_url() -> str:
+    """Secrets [app] url if it's been set to a real address, otherwise the live app address."""
+    u = str(cfg("app", "url", "") or "").strip()
+    if not u or "your-app" in u or "<" in u or "example" in u:
+        u = APP_URL
+    return u.rstrip("/") + "/"
+
+
+def login_link(brand_key: str) -> str:
+    return app_url() if brand_key == "sycomms" else f"{app_url()}?brand={brand_key}"
+
+
+def pbxs() -> dict:
+    """{id: settings} from Secrets ([pbx.<id>] or the old single [ucm]) plus the data store (store wins)."""
+    out = {k: {**v, "_src": "secrets"} for k, v in _secrets_section("pbx").items()}
+    if not out:
         try:
-            rec = json.loads(p.read_text())
-            if after and datetime.fromisoformat(rec.get("synced_at")).timestamp() < after:
-                continue
-            if only_ok and any(st_[1] is False for st_ in rec.get("steps") or []):
-                continue
-            ids.add(rec.get("job_id"))
+            if "ucm" in st.secrets:
+                legacy = dict(st.secrets["ucm"])
+                ldap = dict(st.secrets.get("ldap", {}))
+                legacy.setdefault("name", "Main PBX")
+                if ldap.get("server"):
+                    legacy["ldap_server"] = ldap["server"]
+                for a, b in (("port", "ldap_port"), ("tls_mode", "ldap_tls"), ("bind_dn", "bind_dn"), ("bind_password", "bind_password")):
+                    if a in ldap:
+                        legacy[b] = ldap[a]
+                out["main"] = {**legacy, "_src": "secrets"}
         except Exception:
             pass
-    return ids
-
-
-# =====================================================================
-#  LOGIN — one shared app password, then the engineer gives their name.
-#  Fails closed: if [app] password isn't set in Secrets, nobody gets in.
-# =====================================================================
-def login_screen():
-    render_html(f'<div class="pe-login-head"><div class="pe-logo">{ICON_TOOL}</div>'
-                f'<div class="t">{esc(BRAND["name"])} Job Sheets</div>'
-                '<div class="s">Engineer site visits — fill in, sign off, sync to Zoho.</div></div>')
-    app_pw = secret("app", "password")
-    with st.container(key="card-login"):
-        if not app_pw:
-            st.error("The app password isn't set yet. Add password under [app] in the app's Secrets.")
-            st.stop()
-        names = engineer_names()
-        with st.form("login"):
-            if names:
-                who = st.selectbox("Your name", names, index=None, accept_new_options=True,
-                                   placeholder="Pick or type your name")
-            else:
-                who = st.text_input("Your name", placeholder="e.g. Dave Jones")
-            pw = st.text_input("App password", type="password")
-            ok = st.form_submit_button("Log in", **FULL)
-        if ok:
-            who = (who or "").strip()
-            admin_pw = secret("app", "admin_password")
-            is_admin = bool(admin_pw) and str(admin_pw) != str(app_pw) and hmac.compare_digest(str(admin_pw), pw.strip())
-            if not (is_admin or hmac.compare_digest(str(app_pw), pw.strip())):
-                st.error("That password isn't right.")
-            elif len(who) < 2:
-                st.error("Please enter your name — it goes on the job sheet.")
-            else:
-                ss.engineer = {"name": who.title() if who.islower() else who, "email": "", "admin": is_admin}
-                st.rerun()
-        st.caption("Office staff: log in with the office password to send jobs to subcontractors.")
-    zoho_setup_gate()
-    st.stop()
-
-
-def subbie_stop(title, msg):
-    render_html(f'<div class="pe-login-head"><div class="pe-logo">{ICON_TOOL}</div>'
-                f'<div class="t">{esc(title)}</div><div class="s">{esc(msg)}</div></div>')
-    with st.container(key="card-login"):
-        st.markdown(f"Need help? Call the office on **{esc(BRAND['phone'])}** or email "
-                    f"**{esc(BRAND['support_email'])}**.")
-    st.stop()
-
-
-def link_customer(payload):
-    """(module, id) of the customer a link belongs to — carried in newer links, looked up for older ones."""
-    if payload.get("a"):
-        return payload.get("am") or "Accounts", payload["a"]
-    try:
-        return zoho_client().customer_for_link(payload.get("n", ""), float(payload.get("t") or 0))
-    except ZohoError:
-        return None
-
-
-def resolve_link(payload):
-    """Load the job a subbie link points at: the office's re-link if there is one, else the original booking,
-    else (booking deleted) the customer's account. The job keeps the link's original ID so drafts and the
-    'already sent' check carry on working whichever booking it ends up on."""
-    z = zoho_client()
-    try:
-        target = z.relink_for(payload.get("k"))
-    except ZohoError:
-        target = None
-    m, i = (target["m"], target["i"]) if target else (payload["m"], payload["i"])
-    try:
-        job = z.load_job(m, i)
-        if target:
-            job["notes"] = ("Note: the office has updated the booking for this job — the details below are the latest."
-                            + ("\n\n" + job["notes"] if job.get("notes") else ""))
-    except ZohoError as e:
-        if "no longer exists" not in str(e):
-            raise
-        cust = link_customer(payload)
-        if not cust:
-            raise
-        job = z.load_job(*cust)
-        job["title"] = "Install / site visit"
-        if payload.get("w"):
-            job["start"] = payload["w"]
-        job["notes"] = ("Note: the diary booking for this job has been changed in Zoho since this link was sent — "
-                        "carry on as normal, the job sheet still goes to the right customer."
-                        + ("\n\n" + job["notes"] if job.get("notes") else ""))
-    job["booking"] = {"m": job.get("module"), "i": job.get("id")}
-    job["id"] = payload["i"]
-    return job
-
-
-def subbie_entry(tok):
-    """Someone opened a subcontractor link: show that one job and nothing else."""
-    if ss.get("subbie_token") == tok and "engineer" in ss:
-        return  # already set up in this browser session
-    payload, err = read_subbie_token(tok)
-    if err:
-        subbie_stop("Link not available", err)
-    for k in list(ss.keys()):  # a fresh, locked-down session — nothing from any earlier login
-        del ss[k]
-    if payload["i"] in done_job_ids(after=float(payload.get("t") or 0), only_ok=True):
-        subbie_stop("Job sheet already sent", "This job sheet has been completed and sent to the office. "
-                    "If something needs changing, please contact the office.")
-    try:
-        if payload["m"] == "Demo":
-            day = date.fromisoformat(payload["i"][-10:])
-            job = next(j for j in demo_jobs(day, payload["n"]) if j["id"] == payload["i"])
-        else:
-            if not zoho_client():
-                subbie_stop("Link not available", "The app isn't connected to Zoho at the moment.")
-            with st.spinner("Loading your job…"):
-                job = resolve_link(payload)
-    except ZohoError as e:
-        if "no longer exists" in str(e):
-            subbie_stop("Job not found", "The booking for this job has been removed or moved in Zoho since this link "
-                        "was sent. Please ask the office to re-link it (your link will then work again).")
-        subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
-    except (StopIteration, ValueError) as e:
-        subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
-    if payload.get("s"):
-        job["notes"] = ("Instructions from the office:\n" + payload["s"].strip()
-                        + ("\n\n" + job["notes"] if job.get("notes") else ""))
-    if payload.get("br") in BRANDS:
-        job["brand"] = payload["br"]
-    ss.engineer = {"name": payload["n"], "email": "", "subbie": True, "assigned_by": payload.get("b", "")}
-    ss.subbie_token = tok
-    ss.subbie = payload
-    ss["_subbie_job"] = job
-
-
-_tok = st.query_params.get("job")
-if _tok:
-    subbie_entry(_tok)
-elif ss.get("subbie_token"):  # link removed from the address bar: lock the session again
-    for _k in list(ss.keys()):
-        del ss[_k]
-
-if "engineer" not in ss:
-    login_screen()
-
-ENG = ss.engineer
-IS_SUBBIE = bool(ENG.get("subbie"))
-IS_ADMIN = bool(ENG.get("admin")) and not IS_SUBBIE
-
-
-# =====================================================================
-#  JOB LIST
-# =====================================================================
-@st.cache_data(ttl=120, show_spinner=False)
-def fetch_jobs(day_iso: str, _client, sources: str, conn: str = ""):
-    jobs = _client.list_jobs(date.fromisoformat(day_iso))
-    return jobs, list(_client.last_warnings)
-
-
-def job_record(job):
-    """(module, id) of the Zoho record the job sheet is saved to — an Account, or a Lead."""
-    job = job or {}
-    rid = job.get("record_id") or job.get("account_id")
-    return (job.get("record_module") or "Accounts"), rid
-
-
-def is_linked(job):
-    return bool(job_record(job)[1]) and (job or {}).get("module") != "Demo" and not DEMO
-
-
-def is_mine(job):
-    e = job.get("engineer") or {}
-    my_email = (ENG.get("email") or "").lower()
-    if my_email and e.get("email") and e["email"] == my_email:
-        return True
-    if ENG.get("zoho_user_id") and e.get("id") == str(ENG["zoho_user_id"]):
-        return True
-    return bool(e.get("name")) and e["name"].strip().lower() == ENG["name"].strip().lower()
-
-
-def fmt_time(iso):
-    if not iso:
-        return ""
-    try:
-        return datetime.fromisoformat(iso).astimezone(UK).strftime("%H:%M")
-    except ValueError:
-        return ""
-
-
-def fmt_day(iso):
-    try:
-        d = datetime.fromisoformat(iso).astimezone(UK).date()
-    except (TypeError, ValueError):
-        return "No date"
-    return "Today" if d == date.today() else ("Tomorrow" if d == date.today() + timedelta(days=1) else d.strftime("%A %-d %B"))
-
-
-def guess_visit(job):
-    t = " ".join(str(job.get(k) or "") for k in ("title", "service", "notes")).lower()
-    if any(w in t for w in ("fault", "repair", "not working", "no dial", "down", "issue")):
-        return "Fault / repair"
-    if any(w in t for w in ("survey",)):
-        return "Site survey"
-    if any(w in t for w in ("health", "maint", "check")):
-        return "Maintenance / health check"
-    if any(w in t for w in ("move", "additional", "add ", "extra")):
-        return "Additional equipment / moves & changes"
-    if any(w in t for w in ("collect", "removal", "cease")):
-        return "Collection / removal of equipment"
-    return "New installation"
-
-
-def guess_cover(job, vt):
-    if vt == "New installation":
-        return list(COVER_OPTIONS)
-    t = " ".join(str(job.get(k) or "") for k in ("title", "service", "notes")).lower()
-    out = []
-    if any(w in t for w in ("phone", "call", "handset", "inbound", "outbound", "dial", "voicemail", "extension")):
-        out.append("Phone system")
-    if any(w in t for w in ("broadband", "wifi", "wi-fi", "internet", "router", "fibre", "network")):
-        out.append("Broadband & network")
+    out.update({k: {**v, "_src": "store"} for k, v in store_data()[0].get("pbx", {}).items()})
     return out
 
 
-def new_ref():
-    return f"JS-{datetime.now(UK):%y%m%d}-{uuid.uuid4().hex[:4].upper()}"
+def pbx_label(pid) -> str:
+    p = pbxs().get(pid, {})
+    return f"{p.get('name', pid)} ({urlparse(_url(p)).hostname or pid})"
 
 
-def open_job(job):
-    if job.get("module") not in ("Demo", "Manual") and not job.get("hydrated"):
-        try:
-            with st.spinner("Pulling customer details from Zoho…"):
-                job = zoho_client().hydrate(job)
-        except ZohoError as e:
-            ss["flash"] = ("warn", f"Couldn't pull everything from Zoho ({e}). Fill in any gaps by hand.")
-    vt = guess_visit(job)
-    start = job.get("start")
-    vdate = datetime.fromisoformat(start).astimezone(UK).date() if start else date.today()
-    fresh = {
-        "customer_name": job.get("account_name") or job.get("for_name") or "",
-        "account_number": job.get("account_number", ""),
-        "job_no": new_ref(),
-        "address": job.get("address") or job.get("appt_address") or "",
-        "postcode": job.get("postcode", ""),
-        "contact_name": job.get("contact_name", ""),
-        "contact_phone": job.get("contact_phone", ""),
-        "contact_email": job.get("contact_email", ""),
-        "visit_date": vdate.isoformat(),
-        "engineer": ENG["name"],
-        "visit_type": vt,
-        "covered": guess_cover(job, vt),
-        "fault_reported": job.get("notes", "") if vt in FAULT_TYPES else "",
-        "cust_sign_name": job.get("contact_name", ""),
-        "email_customer": True, "email_office": True, "save_zoho": True, "mark_complete": True,
-    }
-    if vt == "New installation" and "build" not in job:
-        b = fetch_build(job)
-        job["build"] = b  # None = looked, nothing built yet
-        if b:
-            apply_build(fresh, b)
-    if job.get("brand") in BRANDS:  # chosen by the office on the subbie link
-        fresh["brand"] = job["brand"]
-    _start_sheet(job, fresh)
+def _url(p: dict) -> str:
+    u = str(p.get("url", ""))
+    return u if "://" in u or not u else "https://" + u
 
 
-def _start_sheet(job, fresh, restored_msg="Picked up where you left off — your unfinished sheet was restored."):
-    draft = load_draft(job)
-    if draft:
-        fresh.update(draft)
-        ss["flash"] = ("info", restored_msg)
-    fresh["_ext_seed"] = [dict(r) for r in (fresh.get("extensions") or [])]
-    ss.F = fresh
-    ss.job = job
-    ss.nonce = uuid.uuid4().hex[:6]
-    ss.photos = []
-    ss.pop("_draft_hash", None)
-    ss.pop("preview_pdf", None)
-    ss.screen = "sheet"
+def tenant_pbx(slug: str) -> str:
+    t = tenants().get(slug, {})
+    ids = list(pbxs())
+    return str(t.get("pbx") or (ids[0] if ids else ""))
 
 
-# ---------------------------------------------------------------- stage 1 / stage 2 builds
-_BUILD_SKIP = {"customer_name", "account_number", "job_no", "address", "postcode", "contact_name", "contact_phone",
-               "contact_email", "visit_date", "engineer", "visit_type", "work_done", "build_checks", "build_ready",
-               "porting", "port_date", "handsets_provisioned", "cust_sign_name"}
+def auto_apply(pid) -> bool:
+    return bool(pbxs().get(pid, {}).get("auto_apply", True))
 
 
-def build_payload():
-    """What 'Complete build' saves to the customer's account (Wi-Fi passwords included, for the installer)."""
-    keep = {k: v for k, v in F.items()
-            if not k.startswith(("_", "sig_", "meas_")) and k not in
-            ("email_customer", "email_office", "save_zoho", "mark_complete", "include_pw_customer",
-             "cust_unavailable", "unavailable_reason", "show_fault")}
-    return {"_meta": {"type": "sycomms-build", "version": 1, "ref": F.get("job_no"),
-                      "built_by": ENG["name"], "built_at": datetime.now(UK).isoformat(timespec="minutes"),
-                      "customer": F.get("customer_name")},
-            "F": keep}
+def is_mock(pid) -> bool:
+    return bool(pbxs().get(pid, {}).get("mock", False))
 
 
-def fetch_build(job):
-    """Latest stage-1 build saved on this customer (Zoho attachment, or the local copy in demo mode)."""
+def get_client(pid):
+    p = pbxs().get(pid)
+    if not p:
+        return None
+    url = _url(p)
+    endpoint = p.get("endpoint") or (url.rstrip("/") + "/ucm/cgi" if url else None)
+    # Cache keyed on the settings, so changing Secrets always builds a fresh connection
+    args = (pid, bool(p.get("mock", False)), url, p.get("username", ""), p.get("password", ""),
+            endpoint, p.get("mode", "cgi"), bool(p.get("verify_tls", False)), VERSION)
+    client = _make_client(*args)
+    # Belt and braces: a connection cached by an older version of the app lacks newer functions – rebuild it
+    if not all(hasattr(client, f) for f in ("wave_ldap_enabled", "user_contact_settings", "list_departments")):
+        _make_client.clear()
+        client = _make_client(*args)
+    return client
+
+
+@st.cache_resource(show_spinner=False)
+def _make_client(pid, mock, url, username, password, endpoint, mode, verify_tls, version):
+    if mock:
+        m = MockUCM()
+        # demo data so the app has something to show
+        for slug, t in tenants().items():
+            if tenant_pbx(slug) != pid:
+                continue
+            dn = dn_for(t.get("phonebook", slug))
+            m.ensure_phonebook(t.get("phonebook", slug))
+            if not m.books[dn]:
+                for c in [
+                    {"accountnumber": "01743123456", "calleridname": "Acme Plumbing", "department": "Acme Plumbing Ltd", "mobilenumber": "07700900123"},
+                    {"accountnumber": "01952654321", "calleridname": "Jane Smith", "department": "Smith & Co Accountants", "homenumber": "01952654300", "email": "jane@smithco.co.uk", "position": "Partner"},
+                    {"accountnumber": "01691777888", "calleridname": "Oswestry Motors", "department": "Oswestry Motors", "mobilenumber": ""},
+                ]:
+                    m.add_contact(dn, {**{f: "" for f in pb.FIELDS}, **c})
+        return m
+    if not url:
+        return None
+    return UCMClient(base_url=url, username=username, password=password,
+                     endpoint=endpoint, mode=mode, verify_tls=verify_tls)
+
+
+# ============================================================ passwords
+def hash_password(pw: str) -> str:
+    salt = pysecrets.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"pbkdf2${200_000}${salt}${h}"
+
+
+def check_password(pw: str, stored: str) -> bool:
     try:
-        if DEMO or job.get("module") == "Demo":
-            p = BUILDS / f"{_safe(job.get('account_id') or '')}.json"
-            return json.loads(p.read_text()) if job.get("account_id") and p.exists() else None
-        rmod, rid = job_record(job)
-        if not rid or not zoho_client():
-            return None
-        with st.spinner("Checking for a completed build…"):
-            return zoho_client().latest_build(rid, rmod)
+        algo, iters, salt, h = stored.split("$")
+        if algo != "pbkdf2":
+            return False
+        test = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(iters)).hex()
+        return hmac.compare_digest(test, h)
     except Exception:
-        return None
+        return False
 
 
-def apply_build(fresh, b):
-    """Pre-fill an install sheet from the build (customer details from Zoho win; blanks get filled)."""
-    bf = (b or {}).get("F") or {}
-    for k, v in bf.items():
-        if k in _BUILD_SKIP:
-            if k in ("address", "postcode", "contact_name", "contact_phone", "contact_email") and v and not fresh.get(k):
-                fresh[k] = v
-            continue
-        if v not in (None, "", [], 0):
-            fresh[k] = v
-    if bf.get("covered"):
-        fresh["covered"] = bf["covered"]
+def generate_password(n=14) -> str:
+    alphabet = "".join(c for c in string.ascii_letters + string.digits if c not in "O0Il1")
+    return "".join(pysecrets.choice(alphabet) for _ in range(n))
 
 
-def open_build(details: dict, title="System build"):
-    """Stage 1: open a remote build sheet for one customer."""
-    rid = details.get("record_id") or details.get("account_id") or uuid.uuid4().hex[:8]
-    job = {"id": f"build-{rid}", "module": details.pop("_module", "Manual"), "kind": "build", "title": title,
-           "start": None, "end": None, "status": "", "hydrated": True, **details}
-    fresh = {
-        "customer_name": job.get("account_name") or "",
-        "account_number": job.get("account_number", ""),
-        "job_no": f"BLD-{datetime.now(UK):%y%m%d}-{uuid.uuid4().hex[:4].upper()}",
-        "address": job.get("address") or "", "postcode": job.get("postcode", ""),
-        "contact_name": job.get("contact_name", ""), "contact_phone": job.get("contact_phone", ""),
-        "contact_email": job.get("contact_email", ""),
-        "visit_date": date.today().isoformat(), "engineer": ENG["name"],
-        "visit_type": "New installation", "covered": list(COVER_OPTIONS),
-    }
-    prev = details.get("_prev_build") or fetch_build(job)
-    job.pop("_prev_build", None)
-    if prev:  # re-opening a customer that was built before: start from that build
-        bf = prev.get("F") or {}
-        fresh.update({k: v for k, v in bf.items() if k not in ("job_no", "visit_date", "engineer")})
-        fresh["job_no"] = bf.get("job_no") or fresh["job_no"]
-        ss["flash"] = ("info", f"This customer already has a build ({bf.get('job_no') or 'earlier'}) — "
-                               "it's loaded so you can update it. Completing it again saves a new version.")
-    _start_sheet(job, fresh, "Picked up where you left off — your unfinished build was restored.")
+def slugify(name: str) -> str:
+    s = re.sub(r"\b(ltd|limited|llp|plc|uk|the)\b\.?", "", name.lower())
+    s = re.sub(r"[^a-z0-9]+", "", s)
+    return s[:24] or "customer"
 
 
-def subbie_panel(job):
-    """Office only: make a private link so a subcontractor can fill in this one job sheet."""
-    jid = str(job["id"])
-    sent = subbie_assignments().get(jid)
-    label = "Send to a subbie" + (f"  ·  sent to {sent['name']}" if sent else "")
-    with st.expander(label, icon=":material/person_add:"):
-        if not _link_key():
-            st.warning("Add admin_password (or link_secret) under [app] in Secrets to switch subbie links on.")
-            return
-        with st.form(f"subbie_form_{jid}", border=False):
-            name = st.text_input("Subcontractor's name", placeholder="e.g. Dave Jones — goes on the job sheet")
-            days = st.segmented_control("Link works for", list(LINK_DAYS), default="7 days", key=f"sub_days_{jid}")
-            brand = st.segmented_control("Job sheet branded as", BRAND_NAMES, default=BRAND_NAMES[0],
-                                         key=f"sub_brand_{jid}", required=True)
-            note = st.text_area("Instructions for them (optional)", max_chars=400, height=80,
-                                placeholder="e.g. Key safe code is with reception. Ask for Laura on arrival.")
-            go = st.form_submit_button("Create subbie link", icon=":material/link:", **FULL)
-        if go:
-            name = " ".join((name or "").split())
-            if len(name) < 2:
-                st.error("Enter the subcontractor's name — it goes on the job sheet.")
-            else:
-                now = time.time()
-                exp = now + LINK_DAYS.get(days or "7 days", 7) * 86400
-                full, rmod, rid = job, None, None
-                if not DEMO and job.get("module") != "Demo":
-                    try:  # find the customer, so the link still works if the booking is later deleted
-                        full = zoho_client().hydrate(dict(job)) if not job.get("hydrated") else job
-                        rmod, rid = job_record(full)
-                    except ZohoError:
-                        pass
-                payload = {"m": job["module"], "i": jid, "n": name, "b": ENG["name"],
-                           "t": int(now), "x": int(exp), "s": (note or "").strip()[:400],
-                           "k": uuid.uuid4().hex[:6], "br": brand or BRAND_NAMES[0]}
-                if rid:
-                    payload |= {"a": str(rid), "am": rmod,
-                                "w": (full.get("start") or "")[:25], "c": (full.get("account_name") or "")[:60]}
-                tok = make_subbie_token(payload)
-                base = app_base_url()
-                url = f"{base}/?job={tok}" if base else f"?job={tok}"
-                until = datetime.fromtimestamp(exp, UK).strftime("%a %-d %b, %H:%M")
-                ss.setdefault("sub_links", {})[jid] = {"url": url, "name": name, "until": until}
-                record_assignment(jid, {"name": name, "by": ENG["name"], "at": datetime.now(UK).isoformat(),
-                                        "until": until})
-                if rid:
-                    try:  # leave a note on the customer's Zoho record so the office can see who's going
-                        with st.spinner("Noting it on the Zoho account…"):
-                            if rid:
-                                zoho_client().add_note(
-                                    rid, f"Job sent to subcontractor – {name} [link {payload['k']}]",
-                                    f"{job.get('title') or 'Job'} was sent to subcontractor {name} by {ENG['name']} "
-                                    f"to complete the job sheet. Their link works until {until}."
-                                    + (f"\n\nInstructions given: {note.strip()}" if (note or '').strip() else "")
-                                    + f"\n\n[booking {job['module']}:{jid}] [until {int(exp)}]",
-                                    module=rmod)
-                    except ZohoError:
-                        pass
-        made = ss.get("sub_links", {}).get(jid)
-        if made:
-            st.success(f"Link ready for {made['name']} — works until {made['until']}.")
-            st.caption("Copy the link below (or use the copy icon on the box), or send it straight from here:")
-            st.code(made["url"], language=None, wrap_lines=True)
-            cust = job.get("for_name") or job.get("title") or "the job"
-            when = f" on {fmt_day(job['start'])} at {fmt_time(job['start'])}" if job.get("start") else ""
-            msg = (f"Hi {made['name'].split(' ')[0]}, here's the job sheet for {cust}{when}. "
-                   f"Open this link on site, fill it in and get the customer to sign: {made['url']}")
-            q = urllib.parse.quote
-            c1, c2, c3 = st.columns(3)
-            c1.link_button("Email", f"mailto:?subject={q('Job sheet – ' + cust)}&body={q(msg)}",
-                           icon=":material/mail:", **FULL)
-            c2.link_button("Text", f"sms:?&body={q(msg)}", icon=":material/sms:", **FULL)
-            c3.link_button("WhatsApp", f"https://wa.me/?text={q(msg)}", icon=":material/chat:", **FULL)
-        elif sent:
-            st.caption(f"Already sent to {sent['name']} by {sent.get('by', 'the office')} — link works until "
-                       f"{sent.get('until', '?')}. Creating a new link doesn't cancel the old one.")
-
-
-# =====================================================================
-#  OFFICE: CHECK & RE-LINK SUBBIE LINKS (the subbie's URL never changes)
-# =====================================================================
-def _fmt_start(v):
+# ============================================================ login
+def login_screen():
     try:
-        return datetime.fromisoformat(str(v)).astimezone(UK).strftime("%a %-d %b %Y, %H:%M")
-    except (ValueError, TypeError):
-        return str(v or "")[:16] or "no date"
-
-
-def _customer_name(z, mod, rid):
-    try:
-        r = z._get_record(mod, rid)
-        return r.get("Account_Name") or r.get("Company") or r.get("Full_Name") or "Customer"
-    except ZohoError:
-        return "Customer"
-
-
-def check_links():
-    """Every unexpired link sent in the last 45 days (from the notes it left in Zoho) and whether
-    the booking it points at still exists."""
-    z = zoho_client()
-    seen, out, now = set(), [], time.time()
-    for n in z.link_notes():
-        mk = re.search(r"\[link ([0-9a-f]+)\]", n["title"])
-        mb = re.search(r"\[booking (\w+):(\d+)\]", n["content"])
-        mu = re.search(r"\[until (\d+)\]", n["content"])
-        if not mk or not mb or mk.group(1) in seen:
-            continue  # links made before this update can be re-linked by pasting them below
-        seen.add(mk.group(1))
-        if mu and float(mu.group(1)) < now:
-            continue
-        name = n["title"].split("–", 1)[-1].split("[link")[0].strip()
-        try:
-            target = z.relink_for(mk.group(1))
-        except ZohoError:
-            target = None
-        m, i = (target["m"], target["i"]) if target else (mb.group(1), mb.group(2))
-        out.append({"k": mk.group(1), "n": name, "m": m, "i": i, "relinked": bool(target),
-                    "am": n["parent_module"], "a": n["parent_id"], "sent": n["created"],
-                    "ok": z.booking_exists(m, i)})
-    return out
-
-
-def relink_editor(r):
-    z = zoho_client()
-    if not r.get("a"):
-        st.error("Couldn't work out which customer this link is for. Please send them a new link instead.")
-        return
-    if "cust" not in r:
-        r["cust"] = _customer_name(z, r["am"], r["a"])
-        r["ok"] = r.get("ok", z.booking_exists(r["m"], r["i"]))
-    with st.container(border=True):
-        st.markdown(f"**{esc(r['n'])}** · {esc(r['cust'])}")
-        st.caption(("Currently points at a booking that **no longer exists** in Zoho." if not r["ok"] else
-                    "Currently points at a booking that still exists.")
-                   + (" (It has been re-linked before.)" if r.get("relinked") else ""))
-        ck = f"bk_{r['k']}"
-        if ck not in ss:
-            with st.spinner("Finding this customer's bookings…"):
-                try:
-                    ss[ck] = z.customer_bookings(r["am"], r["a"])
-                except ZohoError as e:
-                    st.error(str(e))
-                    ss[ck] = []
-        books = ss[ck]
-        opts = [f"{_fmt_start(b['start'])} · {b['title']} ({b['kind']})" for b in books]
-        opts.append("No booking — just open it on the customer's account")
-        default = next((n for n, b in enumerate(books) if b["i"] == r["i"]), None)
-        pick = st.radio("Point this link at", opts, index=default if default is not None else 0,
-                        key=f"rl_pick_{r['k']}")
-        if st.button("Save re-link", type="primary", icon=":material/link:", key=f"rl_save_{r['k']}", **FULL):
-            n = opts.index(pick)
-            m, i = (books[n]["m"], books[n]["i"]) if n < len(books) else (r["am"], r["a"])
-            try:
-                z.save_relink(r["k"], r["am"], r["a"], m, i,
-                              f"The job sheet link sent to {r['n']} was re-linked by {ENG['name']} to: {pick}. "
-                              "The subbie's link stays the same.")
-                st.success(f"Done — {r['n']}'s link now opens: {pick}. Their link hasn't changed.")
-                ss.pop("link_check", None)
-                ss.pop("relink", None)
-                ss.pop(ck, None)
-            except ZohoError as e:
-                st.error(f"Couldn't save the re-link: {e}")
-
-
-def relink_panel():
-    with st.expander("Subbie links — check & re-link", icon=":material/link:"):
-        st.caption("If a booking is deleted or re-created in Zoho after a subbie link went out, point the link at "
-                   "the new booking here. The subbie keeps using exactly the same link.")
-        if DEMO:
-            st.caption("Not available in demo mode.")
-            return
-        if st.button("Check links sent in the last 45 days", icon=":material/fact_check:", key="rl_check", **FULL):
-            with st.spinner("Checking each link's booking in Zoho…"):
-                try:
-                    ss.link_check = check_links()
-                except ZohoError as e:
-                    st.error(str(e))
-        rows = ss.get("link_check")
-        if rows is not None:
-            broken = [r for r in rows if not r["ok"]]
-            if not rows:
-                st.caption("No live links found (links sent before this update don't show here — paste them below).")
-            elif not broken:
-                st.success(f"All {len(rows)} live link(s) point at a booking that still exists.")
-            for r in broken:
-                c1, c2 = st.columns([3, 1], vertical_alignment="center")
-                with c1:
-                    if "cust" not in r:
-                        r["cust"] = _customer_name(zoho_client(), r["am"], r["a"])
-                    render_html(f"<div><b>{esc(r['cust'])}</b> · sent to {esc(r['n'])} "
-                                f"<span style='color:var(--muted)'>({_fmt_start(r['sent'])})</span><br>"
-                                + chip("Booking missing", "warn") + "</div>")
-                with c2:
-                    if st.button("Re-link", key=f"rl_{r['k']}", icon=":material/link:", **FULL):
-                        ss.relink = r
-        pasted = st.text_input("…or paste a subbie link to check / re-link it", key="rl_paste",
-                               placeholder="https://…streamlit.app/?job=…")
-        if pasted and "job=" in pasted:
-            tok = urllib.parse.unquote(pasted.split("job=", 1)[1].split("&", 1)[0]).strip()
-            payload, err = read_subbie_token(tok)
-            if payload is None:
-                st.error(err)
-            else:
-                if err:
-                    st.warning(err + " Re-linking won't help — send a new link.")
-                if not ss.get("relink") or ss.relink.get("k") != payload.get("k"):
-                    cust = link_customer(payload)
-                    try:
-                        target = zoho_client().relink_for(payload.get("k"))
-                    except ZohoError:
-                        target = None
-                    m, i = (target["m"], target["i"]) if target else (payload["m"], payload["i"])
-                    ss.relink = {"k": payload.get("k"), "n": payload.get("n", ""), "m": m, "i": i,
-                                 "relinked": bool(target), "am": cust[0] if cust else None,
-                                 "a": cust[1] if cust else None}
-        if ss.get("relink"):
-            relink_editor(ss.relink)
-
-
-def jobs_screen():
-    mode = st.segmented_control("Mode", ["Installs & visits", "Builds"], default=ss.get("home_mode", "Installs & visits"),
-                                key="home_mode_t", required=True, label_visibility="collapsed")
-    ss.home_mode = mode
-    if mode == "Builds":
-        return builds_screen()
-    if IS_ADMIN:
-        relink_panel()
-    client = None if DEMO else zoho_client()
-    deals_mode = bool(client and client.is_deals)
-    c1, c2, c3 = st.columns([1.3, 1, 0.8], vertical_alignment="bottom")
-    with c1:
-        day = st.date_input("Diary date", value=ss.get("day", date.today()), format="DD/MM/YYYY", key="day_pick")
-        ss.day = day
-    with c2:
-        view = st.segmented_control("Show", ["Day", "Next 7 days"], default=ss.get("view", "Next 7 days"),
-                                    key="view_t", required=True)
-        ss.view = view
-    with c3:
-        if st.button("Refresh", icon=":material/refresh:", **FULL):
-            fetch_jobs.clear()
-            if client:
-                client._deals_cache = (0.0, None)
-                client._users_until = 0.0
-            st.rerun()
-    mine = False
-
-    days = [day] if view == "Day" else [day + timedelta(days=i) for i in range(7)]
-    jobs, err, warns = [], None, set()
-    for d in days:
-        if DEMO:
-            jobs += demo_jobs(d, ENG["name"])
-            continue
-        try:
-            got, w = fetch_jobs(d.isoformat(), client, ",".join(client.sources), str(id(client)))
-            jobs += got
-            warns.update(w)
-        except ZohoError as e:
-            err = str(e)
-            break
-    if err:
-        st.error(f"Couldn't load the diary from Zoho. {err}")
-    for w in sorted(warns):
-        src = w.split(":", 1)[0]
-        if "oauth scope" in w.lower():
-            st.warning(f"{src} aren't showing yet — the Zoho connection doesn't have permission to read them. "
-                       "Office: log out, open 'Office: Zoho connection' on the login screen and make a new token.")
-        else:
-            st.warning(f"Part of the diary couldn't be loaded — {w}")
-
-    finished = done_job_ids()
-
-    users = client.users() if client else {}
-
-    def people_of(j):
-        names = list(j.get("people") or [])
-        eng = j.get("engineer") or {}
-        if eng.get("name"):
-            names.append(eng["name"])
-        for uid in list(j.get("people_ids") or []) + ([str(eng["id"])] if eng.get("id") else []):
-            nm = users.get(str(uid), {}).get("name")  # names filled in even if they were missing when the diary loaded
-            if nm:
-                names.append(nm)
-        return [n for n in dict.fromkeys(names) if n]
-
-    def same_person(a, b):
-        """'Sam' matches 'Sam Myatt'; 'sam myatt' matches 'Sam Myatt'."""
-        ta, tb = a.lower().split(), b.lower().split()
-        return bool(ta) and all(t in tb for t in ta)
-
-    everyone = "Everyone"
-    staff = {u.get("name") for u in users.values() if u.get("name")} | set(secret("app", "engineer_names", []) or [])
-    hosts = sorted({n for j in jobs for n in people_of(j)} | staff, key=str.lower)  # everyone, every day
-    me = next((h for h in hosts if same_person(ENG["name"], h)), None)
-    if ss.get("host_f_owner") != ENG["name"]:  # new login: always start on the engineer's own bookings
-        ss.host_f = me or ENG["name"]
-        ss.host_f_owner = ENG["name"]
-        ss.pop("host_f_w", None)
-    elif ss.host_f == ENG["name"] and me and me != ENG["name"]:
-        ss.host_f = me  # their Zoho name has turned up — use the exact spelling
-        ss.pop("host_f_w", None)
-
-    with st.container(key="card-diary"):
-        if view == "Day":
-            head = "Today" if day == date.today() else day.strftime("%A %-d %B")
-        else:
-            head = f"{day.strftime('%-d %b')} – {days[-1].strftime('%-d %b')}"
-        f1, f2 = st.columns([1, 1.2])
-        with f1:
-            opts = [everyone] + hosts
-            if ss.host_f not in opts:
-                opts.append(ss.host_f)
-            ss.host_f = st.selectbox("Host / attendee", opts, index=opts.index(ss.host_f), key="host_f_w",
-                                     help="Shows bookings where this person is the host (organiser) "
-                                          "or has been added as a participant.")
-        with f2:
-            q = st.text_input("Search", key="diary_q", placeholder="Customer or title…")
-
-        shown = jobs
-        if ss.host_f != everyone:
-            shown = [j for j in shown if any(same_person(ss.host_f, n) for n in people_of(j))]
-        if q and q.strip():
-            words = q.lower().split()
-            shown = [j for j in shown if all(w in " ".join(str(j.get(k) or "") for k in
-                                                       ("title", "for_name", "account_name", "consultant")).lower()
-                                             for w in words)]
-        sub = (f"{len(shown)} of {len(jobs)} bookings" if len(shown) != len(jobs)
-               else f"{len(jobs)} booking{'s' if len(jobs) != 1 else ''}")
-        if ss.host_f != everyone:
-            sub += f" · {ss.host_f}"
-        section_header("01", f"{head} — diary", sub)
-        if not shown:
-            when = "this day" if view == "Day" else "the next 7 days"
-            title = (f"No bookings for {ss.host_f} {when}" if ss.host_f != everyone and not (q and q.strip())
-                     else "No bookings match")
-            tips = ""
-            if view == "Day":
-                tips += '<li>Try "Next 7 days", or another date</li>'
-            if ss.host_f != everyone or (q and q.strip()):
-                tips += '<li>Pick "Everyone" (or another name) above, or clear the search</li>'
-            tips += '<li>Not booked in Zoho? Use "Job not in the diary" below</li>'
-            render_html(f'<div class="pe-empty"><div class="ic">{ICON_CAL}</div>'
-                        f'<div class="t">{esc(title)}</div><ol>' + tips + '</ol></div>')
-            if view == "Day" and ss.host_f != everyone:
-                if st.button(f"Show {'my' if ss.host_f == me or same_person(ENG['name'], ss.host_f) else ss.host_f + chr(39) + 's'} next 7 days",
-                             type="primary", icon=":material/date_range:", key="show_week", **FULL):
-                    ss.view = "Next 7 days"
-                    ss.pop("view_t", None)
+        qb = st.query_params.get("brand")
+    except Exception:
+        qb = None
+    b = brand_of(key=qb)
+    _, mid, _ = st.columns([1, 1.1, 1])
+    with mid:
+        render_html(f'<div class="pe-login-head"><div class="pe-logo">{ICON_BOOK}</div>'
+                    f'<div class="t">Phone Book Manager</div><div class="s">Manage the contacts your {esc(b["name"])} desk phones can search</div></div>')
+        with st.container(key="card-login"):
+            locked_until = st.session_state.get("locked_until", 0)
+            if time.time() < locked_until:
+                st.error(f"Too many attempts – try again in {int(locked_until - time.time())} seconds.")
+                return
+            with st.form("login"):
+                user = st.text_input("Username").strip().lower()
+                pw = st.text_input("Password", type="password")
+                ok = st.form_submit_button("Sign in", **FULL_WIDTH)
+            if ok:
+                admin_pw = cfg("app", "admin_password")
+                t = tenants().get(user)
+                sm = staff().get(user)
+                if user == "admin" and admin_pw and hmac.compare_digest(pw, str(admin_pw)):
+                    st.session_state.update(role="admin", tenant=None, who="admin", owner=True)
                     st.rerun()
-        if client and getattr(client, "users_error", "") and not users:
-            st.caption(":orange[Couldn't load staff names from Zoho just now, so hosts may be missing — "
-                       "tap Refresh in a moment.]")
-
-    last_day = None
-    for i, job in enumerate(shown):
-        jd = fmt_day(job.get("start"))
-        if view != "Day" and jd != last_day:
-            render_html(f'<div class="pe-dayhead">{esc(jd)}</div>')
-            last_day = jd
-        done = job["id"] in finished
-        with st.container(key=f"card-job-{'done-' if done else ''}{i}"):
-            if job.get("start"):
-                t = fmt_time(job["start"]) + (f"–{fmt_time(job['end'])}" if job.get("end") else "")
-            else:
-                t = "No time set"
-            chips = chip(job.get("status") or "Booked", "accent")
-            if done:
-                chips = chip("Job sheet sent", "good")
-            if job.get("module") == "Events":
-                chips = chip("Meeting", "accent") if not done else chips
-            elif job.get("module") == "Deals" and not done:
-                chips = chip(job.get("status") or "Deal", "accent")
-            who = job.get("consultant") or ((job.get("engineer") or {}).get("name") if not mine else "")
-            if who:
-                chips += chip((f"{job.get('booked_label', 'Consultant')}: " if job.get("consultant") else "") + who)
-            title = job["title"] or ""
-            cust = (job.get("for_name") or job.get("account_name") or "").strip()
-            person = (job.get("contact_hint") or "").strip()
-            if cust and cust.lower() not in title.lower():
-                big, small = cust, title  # company as the heading, meeting title underneath
-            else:
-                big, small = title or cust, ""
-            if person and person.lower() not in (big + " " + small).lower():
-                small = f"{small} · Contact: {person}" if small else f"Contact: {person}"
-            where = ", ".join(x for x in [(job.get("card_address") or job.get("address") or "").strip(),
-                                          (job.get("card_postcode") or job.get("postcode") or "").strip()] if x)
-            addr_html = ""
-            if where:
-                maps = "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(where)
-                addr_html = (f'<a class="job-addr" href="{esc(maps)}" target="_blank" rel="noopener">'
-                             f'{ICON_PIN}<span>{esc(where)}</span></a>')
-            render_html(f'<div class="job-time">{esc(t)}</div><div class="job-title">{esc(big)}</div>'
-                        + (f'<div class="job-cust">{esc(small)}</div>' if small else '')
-                        + addr_html + ('' if (small or addr_html) else '<div style="height:8px"></div>')
-                        + chips)
-            if st.button("Open job sheet" if not done else "Open again", key=f"open_{job['id']}",
-                         type="primary" if not done else "secondary", icon=":material/assignment:", **FULL):
-                open_job(job)
-                st.rerun()
-            if IS_ADMIN and job.get("module") in ("Events", "Deals", "Appointments__s", "Demo"):
-                subbie_panel(job)
-
-    with st.expander("Job not in the diary?", icon=":material/search:"):
-        if not DEMO:
-            term = st.text_input("Search Zoho customers and leads", placeholder="Company name…", key="acc_search")
-            if term and len(term.strip()) >= 2:
-                try:
-                    found = zoho_client().search_accounts(term)
-                except ZohoError as e:
-                    found = []
-                    st.error(str(e))
-                if not found:
-                    st.caption("Nothing found — try one distinctive word, e.g. just \"Lettings\".")
-                for a in found:
-                    label = (f"{a['kind']}: " if a.get("kind") else "") + a["name"] + (f"  ·  {a['number']}" if a["number"] else "") + (f"  ·  {a['postcode']}" if a["postcode"] else "")
-                    if st.button(label, key=f"acc_{a['id']}", **FULL):
-                        try:
-                            details = (zoho_client().lead_details(a["id"]) if a.get("module") == "Leads"
-                                       else zoho_client().account_details(a["id"]))
-                        except ZohoError as e:
-                            details = ({"record_module": "Leads", "record_id": a["id"]} if a.get("module") == "Leads"
-                                       else {"account_id": a["id"]})
-                            details["account_name"] = a["name"]
-                            ss["flash"] = ("warn", str(e))
-                        open_job({"id": f"acc-{a['id']}-{date.today().isoformat()}", "module": "Manual",
-                                  "title": "Unscheduled visit", "start": None, "end": None, "status": "",
-                                  "hydrated": True, **details})
-                        st.rerun()
-        else:
-            st.caption("Demo mode — Zoho search is switched off.")
-        st.markdown("**Start from a quote**")
-        qup = st.file_uploader("Quote JSON from the quotation tool", type=["json"], key="quote_start_up")
-        if qup is not None and st.button("Create job sheet from this quote", type="primary",
-                                         icon=":material/upload_file:", key="quote_start_go", **FULL):
-            try:
-                fields, summary, company = read_quote(qup.getvalue())
-            except (ValueError, UnicodeDecodeError) as e:
-                st.error(f"Couldn't read that file: {e}")
-            else:
-                job = {"id": f"quote-{uuid.uuid4().hex[:8]}", "module": "Manual", "title": f"Installation – {company}",
-                       "start": None, "end": None, "status": "", "hydrated": True, "account_name": company}
-                if not DEMO and zoho_client() and company:
-                    try:  # link to the Zoho customer automatically when the name matches exactly
-                        hit = [a for a in zoho_client().search_accounts(company)
-                               if a["name"].strip().lower() == company.strip().lower()]
-                        if len(hit) >= 1:
-                            a = hit[0]
-                            job.update(zoho_client().lead_details(a["id"]) if a["module"] == "Leads"
-                                       else zoho_client().account_details(a["id"]))
-                    except ZohoError:
-                        pass
-                open_job(job)
-                apply_quote(fields, summary, overwrite_customer=not job.get("record_id"))
-                st.rerun()
-        st.markdown("**Or**")
-        if st.button("Start a blank job sheet", icon=":material/note_add:", **FULL):
-            open_job({"id": f"blank-{uuid.uuid4().hex[:8]}", "module": "Manual", "title": "Blank job sheet",
-                      "start": None, "end": None, "status": "", "hydrated": True})
-            st.rerun()
-
-    recent = history(ENG["name"])
-    if recent:
-        with st.expander(f"My recent job sheets ({len(recent)})", icon=":material/history:"):
-            for r in recent[:15]:
-                pdf = HISTORY / f"{_safe(r['ref'])}-customer.pdf"
-                c1, c2 = st.columns([3, 1], vertical_alignment="center")
-                c1.markdown(f"**{esc(r['customer'])}**  \n{esc(r['visit_type'])} · {esc(r['visit_date'])} · `{esc(r['ref'])}`")
-                if pdf.exists():
-                    c2.download_button("PDF", data=pdf.read_bytes(), file_name=pdf.name, mime="application/pdf",
-                                       key=f"dl_{r['ref']}", **FULL)
+                elif sm and not sm.get("disabled") and check_password(pw, sm.get("password_hash", "")):
+                    st.session_state.update(role="admin", tenant=None, who=user, owner=False)
+                    st.rerun()
+                elif t and t.get("password_hash") and check_password(pw, t["password_hash"]) and not t.get("disabled"):
+                    st.session_state.update(role="tenant", tenant=user, who=user)
+                    st.rerun()
+                else:
+                    n = st.session_state.get("fails", 0) + 1
+                    st.session_state["fails"] = n
+                    if n >= 5:
+                        st.session_state["locked_until"] = time.time() + 120
+                        st.session_state["fails"] = 0
+                    st.error("Username or password not recognised.")
+        st.caption(f"Need help? Contact {b['name']}: {support_line(b)}")
 
 
-# =====================================================================
-#  JOB SHEET
-# =====================================================================
-def prepare_photos():
-    out = []
-    for i, f in enumerate(ss.get("photos_upload") or []):
+# ============================================================ PBX helpers
+def load_contacts(client, dn, force=False):
+    key = f"contacts::{id(client)}::{dn}"
+    if force or key not in st.session_state:
+        st.session_state[key] = client.list_contacts(dn)
+    return st.session_state[key]
+
+
+def publish(client, dn, changes, apply=True, wave_dept=None) -> dict:
+    ops = ([("remove", c) for c in changes["remove"]] + [("update", c) for c in changes["update"]]
+           + [("add", c) for c in changes["add"]])
+    errors, done = [], 0
+    bar = st.progress(0.0, text="Publishing to the phone system…")
+    for i, (kind, c) in enumerate(ops, 1):
         try:
-            im = ImageOps.exif_transpose(Image.open(io.BytesIO(f.getvalue()))).convert("RGB")
-            im.thumbnail((1600, 1600))
-            b = io.BytesIO()
-            im.save(b, "JPEG", quality=82)
-            out.append((f"Photo {i + 1} – {f.name}", b.getvalue()))
-        except Exception:
-            continue
-    return out
+            if kind in ("remove", "update"):
+                client.delete_contact(dn, c["accountnumber"])
+            if kind in ("add", "update"):
+                client.add_contact(dn, c)
+            done += 1
+        except (UCMError, Exception) as e:  # keep going, report at the end
+            errors.append({"Contact": c.get("calleridname"), "Number": c.get("accountnumber"), "Action": kind, "Error": str(e)[:160]})
+        bar.progress(i / max(len(ops), 1), text=f"Publishing… {i}/{len(ops)}")
+    client.refresh_phonebook(dn)
+    wave_res = None
+    if wave_dept:
+        bar.progress(1.0, text="Updating Wave contacts…")
+        try:
+            wave_res = wv.sync(client, int(wave_dept), client.list_contacts(dn))
+            for e in wave_res["errors"]:
+                errors.append({"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]})
+        except Exception as e:
+            errors.append({"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]})
+    applied = False
+    if apply and (done or (wave_res and (wave_res["added"] or wave_res["updated"] or wave_res["removed"]))):
+        try:
+            client.apply_changes()
+            applied = True
+        except Exception as e:
+            errors.append({"Contact": "-", "Number": "-", "Action": "apply", "Error": str(e)[:160]})
+    bar.empty()
+    return {"done": done, "errors": errors, "applied": applied, "at": time.strftime("%H:%M"), "wave": wave_res}
 
 
-def problems():
-    p = []
-    if not (F.get("customer_name") or "").strip():
-        p.append("Customer / business name")
-    if not F.get("visit_type"):
-        p.append("Visit type")
-    if not (F.get("work_done") or "").strip():
-        p.append("Work carried out / notes")
-    if F.get("show_fault") and not F.get("fault_outcome"):
-        p.append("Fault outcome")
-    if not F.get("cust_unavailable"):
-        if not (F.get("cust_sign_name") or "").strip():
-            p.append("Customer name (sign-off)")
-        if not F.get("sig_customer"):
-            p.append("Customer signature")
-    if not F.get("sig_engineer"):
-        p.append("Engineer signature")
-    return p
+def load_wave_contacts(client, dept_id, force=False):
+    """Wave-only customers: their contact list IS their department's External Contacts."""
+    key = f"contacts::{id(client)}::wave{dept_id}"
+    if force or key not in st.session_state:
+        seen, out = set(), []
+        for w in client.list_external(int(dept_id)):
+            c = wv.from_wave(w)
+            if c["accountnumber"] and c["accountnumber"] not in seen:
+                seen.add(c["accountnumber"])
+                out.append(c)
+        st.session_state[key] = sorted(out, key=lambda c: (c["calleridname"] or c["accountnumber"]).lower())
+    return st.session_state[key]
 
 
-def sheet_screen():
-    job = ss.job
-    linked = is_linked(job)
-    top1, top2 = st.columns([1, 2.4] if not IS_SUBBIE else [0.001, 1], vertical_alignment="center")
-    with top1:
-        if not IS_SUBBIE and st.button("Builds" if building() else "My jobs", icon=":material/arrow_back:", **FULL):
-            save_draft()
-            ss.screen = "jobs"
+def publish_wave_only(client, dept_id, current, changes, apply=True) -> dict:
+    want = {c["accountnumber"]: c for c in current}
+    for c in changes["remove"]:
+        want.pop(c["accountnumber"], None)
+    for c in changes["update"] + changes["add"]:
+        want[c["accountnumber"]] = c
+    with st.spinner("Updating your Wave contacts…"):
+        r = wv.sync(client, int(dept_id), list(want.values()))
+    errors = [{"Contact": "Wave", "Number": "-", "Action": "wave", "Error": str(e)[:160]} for e in r["errors"]]
+    changed = r["added"] + r["updated"] + r["removed"]
+    applied = False
+    if apply and changed:
+        try:
+            client.apply_changes()
+            applied = True
+        except Exception as e:
+            errors.append({"Contact": "-", "Number": "-", "Action": "apply", "Error": str(e)[:160]})
+    return {"done": changed, "errors": errors, "applied": applied, "at": time.strftime("%H:%M"), "wave": r}
+
+
+# ============================================================ tenant view
+def tenant_view(slug: str, as_admin=False):
+    t = tenants().get(slug, {})
+    prefix = t.get("phonebook", slug)
+    dn = dn_for(prefix)
+    name = t.get("name", slug)
+    wave_only = bool(t.get("wave_only"))
+    wdept = t.get("wave_dept_id")
+    pid = tenant_pbx(slug)
+    client = get_client(pid)
+    hero_slot = st.empty()
+
+    if as_admin:
+        if st.button("← Back to admin"):
+            st.session_state.pop("admin_as", None)
             st.rerun()
-    with top2:
-        chips = chip("Stage 1 · Remote build", "accent") if building() else ""
-        if job.get("start"):
-            chips += chip(f"{fmt_time(job['start'])}–{fmt_time(job.get('end'))}", "accent")
-        if F.get("account_number"):
-            chips += chip(f"Acc {F['account_number']}")
-        chips += chip("Linked to Zoho", "good") if linked else chip("Not linked to a Zoho account" if not DEMO else "Demo job", "warn")
-        if not building() and job.get("build"):
-            chips += chip("Build loaded", "good")
-        render_html(f"<div style='padding-top:6px'>{chips}</div>")
 
-    if job.get("notes"):
-        render_html(f'<div class="pe-note"><b>Office notes for this job</b>{esc(job["notes"]).replace(chr(10), "<br>")}</div>')
+    pending = st.session_state.get(f"pending::{slug}")
+    result = st.session_state.get(f"result::{slug}")
 
-    if not linked and not DEMO and zoho_client() and not IS_SUBBIE:
-        with st.expander("Link this job to a Zoho account", icon=":material/link:", expanded=True):
-            st.caption("This booking isn't linked to a customer in Zoho. Find the customer (or lead) so the job "
-                       "sheet, notes and emails are saved against it.")
-            if job.get("link_info"):
-                st.caption(f"What Zoho has on this booking: {job['link_info']}")
-            guess = re.split(r"\s[–—-]\s|:", job.get("title") or "")[-1].strip()
-            default_term = F.get("customer_name") or job.get("for_name") or guess
-            term = st.text_input("Search Zoho customers and leads", value=default_term, key=wkey("link_search"),
-                                 placeholder="Company name…")
-            if term and len(term.strip()) >= 2:
-                try:
-                    found = zoho_client().search_accounts(term)
-                except ZohoError as e:
-                    found = []
-                    st.error(str(e))
-                if not found:
-                    st.caption("Nothing found — try one distinctive word, e.g. just \"Lettings\".")
-                for a in found[:10]:
-                    label = (f"{a['kind']}: " if a.get("kind") else "") + a["name"] + (f"  ·  {a['number']}" if a["number"] else "") + (f"  ·  {a['postcode']}" if a["postcode"] else "")
-                    if st.button(label, key=wkey(f"link_{a['id']}"), icon=":material/add_link:", **FULL):
-                        link_account(a["id"], a.get("module", "Accounts"))
-                        st.rerun()
+    online = True
+    contacts = []
+    try:
+        if client is None:
+            raise UCMError("this customer's phone system isn't set up in Secrets")
+        if wave_only:
+            if not wdept:
+                raise UCMError("this customer isn't linked to a Wave department yet")
+            contacts = load_wave_contacts(client, wdept)
+        else:
+            contacts = load_contacts(client, dn)
+    except Exception as e:
+        online = False
+        st.error(f"Couldn't reach the phone system just now. Please try again shortly. ({str(e)[:120]})")
 
-    if not F.get("_quote_loaded") and not IS_SUBBIE:
-        with st.expander("Load details from the quote (JSON)", icon=":material/upload_file:"):
-            st.caption("Upload the quote saved from the quotation tool — it fills in the handsets, software, "
-                       "broadband package and router that were sold. Bank details in the file are ignored.")
-            up = st.file_uploader("Quote JSON", type=["json"], key=wkey("quote_up"), label_visibility="collapsed")
+    # ---------------------------------------------------- 01 current phone book
+    with st.container(key="card-current"):
+        c1, c2, c3 = st.columns([3, 1, 1])
+        with c1:
+            section_header("01", "Your phone book", f"{len(contacts)} contacts in your company directory (Wave app and desk phones)" if wave_only
+                           else f"{len(contacts)} contacts your phones can search right now")
+        with c2:
+            if st.button("↻ Refresh", key="refresh", **FULL_WIDTH):
+                st.session_state.pop(f"contacts::{id(client)}::wave{wdept}" if wave_only else f"contacts::{id(client)}::{dn}", None)
+                st.rerun()
+        with c3:
+            st.download_button("Download CSV", pb.export_csv(contacts), file_name=f"{prefix}-phonebook.csv",
+                               mime="text/csv", disabled=not contacts, **FULL_WIDTH)
+        if contacts:
+            q = st.text_input("Search", placeholder="Name, company or number", label_visibility="collapsed")
+            df = pb.to_display(contacts)
+            if q:
+                ql = q.lower()
+                df = df[df.apply(lambda r: ql in " ".join(map(str, r.values)).lower(), axis=1)]
+            show_df(df, height=min(420, 38 + 35 * max(len(df), 1)))
+        elif online:
+            empty_state(ICON_BOOK, "Your phone book is empty", [
+                "Download the template below and fill in your contacts",
+                "Upload it in step 02",
+                "Check the changes and press Publish – your phones update straight away",
+            ])
+
+    # ---------------------------------------------------- 02 make changes
+    with st.container(key="card-changes"):
+        section_header("02", "Make changes", "Upload a spreadsheet, or edit your contacts online")
+        tab_up, tab_edit = st.tabs(["Upload a file", "Edit online"])
+        with tab_up:
+            a, b = st.columns([2, 1])
+            with a:
+                up = st.file_uploader("CSV or Excel file", type=["csv", "xlsx", "xls"], key=f"up::{slug}::{st.session_state.get('up_gen', 0)}")
+            with b:
+                st.download_button("Download template", pb.template_csv(), file_name="phonebook-template.csv", mime="text/csv", **FULL_WIDTH)
+                mode = st.radio("When I upload", ["Replace my whole phone book", "Only add or update contacts"],
+                                key="upmode", help="Replace removes anyone who isn't in your file.")
             if up is not None:
                 try:
-                    fields, summary, _co = read_quote(up.getvalue())
-                    apply_quote(fields, summary, overwrite_customer=False)
-                    ss["flash"] = ("info", "Quote loaded — kit, software and broadband filled in. Check them on site.")
-                    st.rerun()
-                except (ValueError, UnicodeDecodeError) as e:
+                    raw = pb.read_upload(up)
+                    auto, guessed = pb.suggest_mapping(raw)
+                    fkey = f"{slug}::{up.name}::{up.size}"
+                    targets = ["", "calleridname", "department", "accountnumber", "mobilenumber", "homenumber",
+                               "email", "position", "firstname", "lastname", "fax"]
+                    by_col = {v: k for k, v in auto.items()}
+                    render_html('<div class="pe-section" style="margin-top:6px"><div class="badge">✓</div><div>'
+                                '<div class="t">Match your columns</div><div class="s">Check each column of your file goes to the '
+                                'right place – change any that are wrong</div></div></div>')
+                    for col, why in guessed.items():
+                        st.info(f"We think “{col}” is **{pb.DISPLAY[by_col[col]]}** ({why}) – change it below if not.")
+                    mapping = {}
+                    cols = list(raw.columns)
+                    for i in range(0, len(cols), 3):
+                        row = st.columns(3)
+                        for j, col in enumerate(cols[i:i + 3]):
+                            with row[j]:
+                                sample = ", ".join(str(v) for v in raw[col].head(3).tolist() if str(v).strip())[:60]
+                                pick = st.selectbox(f"“{col}”", targets, index=targets.index(by_col.get(col, "")),
+                                                    format_func=lambda k: "— don't import —" if not k else pb.DISPLAY[k],
+                                                    key=f"map::{fkey}::{col}", help=f"e.g. {sample}" if sample else "Empty column")
+                                if pick:
+                                    if pick in mapping:
+                                        st.caption(f"⚠ {pb.DISPLAY[pick]} is already set from “{mapping[pick]}” – only one column can be used.")
+                                    else:
+                                        mapping[pick] = col
+                    checks = pb.sanity_check(raw, mapping)
+                    for level, msg in checks:
+                        {"error": st.error, "warning": st.warning, "info": st.caption}[level](msg)
+                    if mapping:
+                        prev, _ = pb.normalise(raw.head(6), mapping)
+                        if prev:
+                            st.caption("How your first few contacts will look:")
+                            show_df(pb.to_display(prev, [f for f in ["calleridname", "department", "accountnumber", "mobilenumber",
+                                                                      "homenumber", "email", "position"] if f in mapping
+                                                         or (f == "calleridname")]))
+                    has_err = any(l == "error" for l, _ in checks)
+                    warns = [m for l, m in checks if l == "warning"]
+                    ok = True
+                    if warns and not has_err:
+                        ok = st.checkbox("I've checked the warnings above – carry on", key=f"mapok::{fkey}")
+                    if st.button("Check my file", type="primary", key="check_file", disabled=has_err or not ok):
+                        good, problems = pb.normalise(raw, mapping)
+                        st.session_state[f"pending::{slug}"] = {
+                            "contacts": good, "problems": problems, "replace": mode.startswith("Replace"),
+                            "source": f"file “{up.name}”"}
+                        st.session_state.pop(f"result::{slug}", None)
+                        st.rerun()
+                except Exception as e:
                     st.error(f"Couldn't read that file: {e}")
-
-    # ---------------- 01 customer
-    with st.container(key="card-s1"):
-        section_header("01", "Customer & build details" if building() else "Customer & visit details",
-                       "Pulled from Zoho — correct anything that's changed")
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            txt("customer_name", "Customer / business name")
-        with c2:
-            txt("job_no", "Build ref" if building() else "Job / order no.")
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            txt("address", "Installation address")
-        with c2:
-            txt("postcode", "Postcode")
-        c1, c2 = st.columns(2)
-        with c1:
-            txt("contact_name", "Site contact")
-        with c2:
-            txt("contact_phone", "Contact number")
-        c1, c2 = st.columns(2)
-        with c1:
-            txt("contact_email", "Email address", placeholder="Customer copy is sent here")
-        with c2:
-            vd = st.date_input("Build date" if building() else "Visit date", value=date.fromisoformat(F["visit_date"]),
-                               format="DD/MM/YYYY", key=wkey("visit_date"))
-            F["visit_date"] = vd.isoformat()
-        if building():
-            brand_picker()
-            multi("covered", "What's being built?", COVER_OPTIONS)
-        else:
-            c1, c2 = st.columns(2)
-            with c1:
-                tm("arrival", "Arrival time")
-            with c2:
-                tm("finish", "Finish time")
-            with st.container(horizontal=True, gap="small"):
-                st.button("Arrived now", key="arr_now", on_click=set_now, args=("arrival",),
-                          icon=":material/login:", width="stretch")
-                st.button("Finished now", key="fin_now", on_click=set_now, args=("finish",),
-                          icon=":material/logout:", width="stretch")
-    if building():
-        return build_sheet_rest()
-    if job.get("build"):
-        built_panel(job["build"])
-
-    # ---------------- 02 work
-    with st.container(key="card-s2"):
-        section_header("02", "Visit type & work carried out")
-        vt = pick("visit_type", "Visit type", VISIT_TYPES, allow_new=False, placeholder="Choose…")
-        F["show_fault"] = vt in FAULT_TYPES
-        multi("covered", "What did this visit involve?", COVER_OPTIONS)
-        if F["show_fault"]:
-            area("fault_reported", "Fault reported", placeholder="What the customer / office reported", height=80, save=True)
-            c1, c2 = st.columns(2)
-            with c1:
-                pick("fault_category", "Fault category", FAULT_CATEGORIES)
-            with c2:
-                pick("root_cause", "Cause found", ROOT_CAUSES)
-            one("fault_outcome", "Outcome", FAULT_OUTCOMES)
-            txt("parts_used", "Parts / equipment used or swapped", placeholder="e.g. replaced T54W handset, PSU")
-        area("work_done", "Work carried out / engineer notes",
-             placeholder="What you did on site — the office and customer will see this", save=True)
-        one("billable", "Billing", BILLING)
-
-    covered = F.get("covered") or []
-    n = 3
-    # ---------------- 03 phones
-    if "Phone system" in covered:
-        phones_card(n)
-        n += 1
-
-    # ---------------- 04 broadband (one card per line / site)
-    if "Broadband & network" in covered:
-        count = max(1, int(F.get("bb_count") or 1))
-        for i in range(count):
-            broadband_line(i, count, n)
-        if st.button("Add another broadband line", icon=":material/add:", key=wkey("bb_add"), **FULL):
-            F["bb_count"] = count + 1
-            st.rerun()
-        n += 1
-
-    # ---------------- testing & sign-off
-    with st.container(key="card-s5"):
-        section_header(f"{n:02d}", "Testing, handover & sign-off")
-        if "Phone system" in covered:
-            multi("calls_tested", "Phone calls tested", CALL_TESTS)
-            if F.get("visit_type") == "New installation":
-                multi("training", "Training given", TRAINING)
-        c1, c2 = st.columns(2)
-        if "Broadband & network" in covered:
-            with c1:
-                one("bb_tested", "Broadband / Wi-Fi tested", ["Yes", "No"])
-            with c2:
-                one("shown_system", "Customer shown how to use system", ["Yes", "No"])
-        else:
-            with c1:
-                one("shown_system", "Customer shown how to use system", ["Yes", "No"])
-        one("followup_needed", "Follow-up visit needed?", ["Yes", "No"])
-        area("outstanding", "Outstanding items / issues", placeholder="Anything left to do, ordered, or waiting on", height=80, save=True)
-        st.file_uploader("Site photos (optional)", type=["jpg", "jpeg", "png", "heic", "webp"],
-                         accept_multiple_files=True, key="photos_upload",
-                         help="On a phone this opens the camera. Photos go on the PDF and onto the Zoho account.")
-        st.divider()
-        txt("cust_sign_name", "Customer name (printed)")
-        chk("cust_unavailable", "Customer not available to sign")
-        if F.get("cust_unavailable"):
-            pick("unavailable_reason", "Reason", UNAVAILABLE_REASONS)
-        else:
-            signature("sig_customer", "Customer signature")
-        signature("sig_engineer", f"Engineer signature — {ENG['name']}")
-
-    # ---------------- send & sync
-    with st.container(key="card-s6"):
-        section_header(f"{n + 1:02d}", "Send & sync", "Check what happens when you press the button")
-        brand_picker()
-        has_email = bool(re.match(r"[^@\s]+@[^@\s]+\.[^@\s]+$", (F.get("contact_email") or "").strip()))
-        chk("email_customer", f"Email the customer a copy ({F.get('contact_email') or 'no email on file'})",
-            disabled=not has_email)
-        if "Broadband & network" in covered and any(l.get("wifi_pw") or l.get("guest_pw") for l in bb_lines(F)):
-            chk("include_pw_customer", "Include Wi-Fi passwords on the customer's copy",
-                help="The office copy and the Zoho copy never show Wi-Fi passwords.")
-        if IS_SUBBIE:
-            F["email_office"], F["save_zoho"], F["mark_complete"] = True, True, True
-            st.caption("The completed job sheet goes straight to the office.")
-        else:
-            chk("email_office", f"Email the office ({B()['office_email'] or 'not set up'})",
-                disabled=not B()["office_email"])
-        if (F.get("email_customer") or F.get("email_office")) and not IS_SUBBIE:
-            st.caption(f"Emails are sent from **{B()['send_from']}** through Zoho.")
-            if not linked:
-                st.caption(":orange[This job isn't linked to a Zoho account, so Zoho can't send it"
-                           + (" — it will go via the backup email instead.]" if secret("smtp") else ".]"))
-        if not IS_SUBBIE:
-            chk("save_zoho", "Save PDF + notes to the customer's Zoho account", disabled=not linked)
-        appt = job.get("module") not in ("Demo", "Manual") and not DEMO
-        if appt and ZohoClient.can_mark_complete_job(job) and not IS_SUBBIE:
-            chk("mark_complete", "Mark the Zoho appointment as completed")
-
-        issues = problems()
-        if issues:
-            render_html("<div style='margin:6px 0 4px;color:var(--muted);font-size:.8rem'>Still needed:</div>"
-                        + "".join(chip(i, "warn") for i in issues))
-        c1, c2 = st.columns([1, 1.6])
-        with c1:
-            st.download_button("Preview PDF", data=lambda: build_pdf(_pdf_fields(), B(), "customer", prepare_photos()),
-                               file_name=f"{F.get('job_no')}-preview.pdf", mime="application/pdf",
-                               icon=":material/visibility:", on_click="ignore", **FULL)
-        with c2:
-            if st.button("Complete & sync job", type="primary", icon=":material/cloud_upload:",
-                         disabled=bool(issues), **FULL):
-                do_sync()
+        with tab_edit:
+            st.caption("Change, add (bottom row) or delete rows, then press Review my edits. Nothing changes on your phones until you publish.")
+            edit_cols = ["calleridname", "department", "accountnumber", "mobilenumber", "homenumber", "email", "position"]
+            edited = st.data_editor(pb.to_display(contacts, edit_cols), num_rows="dynamic", hide_index=True,
+                                    key=f"editor::{slug}::{st.session_state.get('ed_gen', 0)}", **FULL_WIDTH)
+            if st.button("Review my edits", type="primary", key="review_edits"):
+                rev = {v: k for k, v in pb.DISPLAY.items()}
+                good, problems = pb.normalise(edited.fillna(""), {rev[c]: c for c in edited.columns})
+                st.session_state[f"pending::{slug}"] = {"contacts": good, "problems": problems, "replace": True, "source": "online edits"}
+                st.session_state.pop(f"result::{slug}", None)
                 st.rerun()
 
-    save_draft()
-
-
-def extensions_editor():
-    """Who's on which extension / DDI / handset — filled in at the build, checked at the install."""
-    if "_ext_seed" not in F:
-        F["_ext_seed"] = [dict(r) for r in (F.get("extensions") or [])]
-    seed = F["_ext_seed"] or [{c: "" for c in EXT_COLS}]
-    st.markdown("**Extension list**")
-    st.caption("One row per user. Tap a cell to edit; use the + at the bottom to add rows.")
-    df = pd.DataFrame(seed, columns=EXT_COLS).fillna("").astype(str)
-    out = st.data_editor(
-        df, key=wkey(f"ext_{F.get('_ext_v', 0)}"), num_rows="dynamic", hide_index=True, width="stretch",
-        column_config={c: st.column_config.TextColumn(c) for c in EXT_COLS})
-    F["extensions"] = [{c: str(r.get(c) or "").strip() for c in EXT_COLS} for r in out.to_dict("records")
-                       if any(str(r.get(c) or "").strip() for c in EXT_COLS)]
-    users = int(F.get("users_number") or 0)
-    if building() and users and len(F["extensions"]) < users:
-        if st.button(f"Add rows for all {users} users", icon=":material/playlist_add:", key=wkey("ext_fill")):
-            rows = list(F["extensions"])
-            start = 201
-            used = {r.get("Extension") for r in rows}
-            while len(rows) < users:
-                while str(start) in used:
-                    start += 1
-                rows.append({"Name": "", "Extension": str(start), "DDI": "", "Handset": "", "MAC": ""})
-                used.add(str(start))
-            F["extensions"] = F["_ext_seed"] = rows
-            F["_ext_v"] = int(F.get("_ext_v", 0)) + 1
-            st.rerun()
-
-
-def brand_picker():
-    """'Send as' — which company the PDF, thank-you card and emails are branded as."""
-    if F.get("brand") not in BRANDS:
-        F["brand"] = BRAND_NAMES[0]
-    if IS_SUBBIE or len(BRANDS) < 2:
-        return
-    F["brand"] = st.segmented_control("Send as", BRAND_NAMES, default=F["brand"], key=wkey("brand"), required=True)
-    b = B()
-    st.caption(f"Branded as **{b['name']}** · emails from {b['send_from']} · customer contact {b['support_email']} / {b['phone']}")
-
-
-def phones_card(n):
-    with st.container(key="card-s3"):
-        section_header(f"{n:02d}", "Phone system & handsets")
-        one("platform", "Phone system / platform", PLATFORMS)
-        one("handset_models", "Handset make / model", HANDSET_MAKES)
-        if F.get("handset_models") == "Other":
-            txt("handset_make_other", "Other make / model", placeholder="e.g. Poly VVX 350")
-        c1, c2 = st.columns(2)
-        with c1:
-            num("handsets_required", "Handsets to install" if building() else "Handsets required")
-        with c2:
-            if building():
-                num("handsets_provisioned", "Handsets provisioned")
+    # ---------------------------------------------------- 03 review & publish
+    changes = None
+    with st.container(key="card-review"):
+        section_header("03", "Review & publish", "Nothing changes on your phones until you press Publish")
+        if result:
+            if result["errors"]:
+                st.warning(f"Published {result['done']} change(s) at {result['at']}, but {len(result['errors'])} didn't go through:")
+                show_df(pd.DataFrame(result["errors"]))
             else:
-                num("handsets_installed", "Handsets installed")
-        req, inst = F.get("handsets_required") or 0, F.get("handsets_installed") or 0
-        if building():
-            inst = 0
-        if req and inst and inst < req:  # only once an installed figure has been entered
-            st.caption(f":orange[{req - inst} fewer handset{'s' if req - inst != 1 else ''} installed than required — "
-                       "add the reason under Outstanding items.]")
-        multi("handset_types", "Handset type(s)", HANDSET_TYPES)
-        txt("handset_other", "Other handset type", placeholder="Optional")
-        one("software_included", "Software included?", ["Yes", "No"])
-        if F.get("software_included") == "Yes":
-            software_picker()
+                st.success(f"Done – {result['done']} change(s) published at {result['at']}. "
+                           + ("" if wave_only else "Your phones will see them on their next search.")
+                           + ("Your company directory (Wave app and desk phones) is up to date." if wave_only else (" Your Wave app contacts have been updated too." if result.get("wave") else "")))
+            if result["done"] and not result["applied"]:
+                st.info("Changes are saved on the phone system and will go live after the next system update.")
+        if not pending:
+            if not result:
+                empty_state(ICON_UPLOAD, "No changes waiting", [
+                    "Upload a file or edit your contacts online in step 02",
+                    "We'll show you exactly what will be added, changed and removed",
+                    "Press Publish to send it to your phones",
+                ])
+        else:
+            changes = pb.diff(contacts, pending["contacts"], pending["replace"])
+            n_changes = len(changes["add"]) + len(changes["update"]) + len(changes["remove"])
+            render_html(
+                f'<div style="margin-bottom:10px">From {esc(pending["source"])}: '
+                + chip(f"{len(changes['add'])} new", "good") + chip(f"{len(changes['update'])} changed", "accent")
+                + chip(f"{len(changes['remove'])} removed", "bad" if changes["remove"] else "")
+                + chip(f"{len(changes['same'])} unchanged")
+                + (chip(f"{len(pending['problems'])} skipped", "warn") if pending["problems"] else "") + "</div>")
+            tabs = st.tabs(["New", "Changed", "Removed", "Skipped rows"])
+            for tab, key in zip(tabs[:3], ["add", "update", "remove"]):
+                with tab:
+                    if changes[key]:
+                        show_df(pb.to_display(changes[key]), height=min(320, 38 + 35 * len(changes[key])))
+                    else:
+                        st.caption("Nothing here.")
+            with tabs[3]:
+                if pending["problems"]:
+                    st.caption("These rows won't be published. Fix them in your file and upload again if you need them.")
+                    show_df(pd.DataFrame(pending["problems"]))
+                else:
+                    st.caption("Every row was fine.")
+
+            risky = pending["replace"] and len(contacts) >= 5 and len(changes["remove"]) > len(contacts) * 0.5
+            confirmed = True
+            if risky:
+                st.warning(f"This will remove {len(changes['remove'])} of your {len(contacts)} existing contacts.")
+                confirmed = st.checkbox("Yes, I want to remove them", key="confirm_remove")
+            b1, b2, _ = st.columns([1.2, 1, 3])
+            with b1:
+                go = st.button(f"Publish {n_changes} change{'s' if n_changes != 1 else ''}", type="primary",
+                               disabled=(n_changes == 0 or not confirmed or not online), **FULL_WIDTH)
+            with b2:
+                if st.button("Discard", **FULL_WIDTH):
+                    st.session_state.pop(f"pending::{slug}", None)
+                    st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
+                    st.rerun()
+            if go:
+                res = (publish_wave_only(client, wdept, contacts, changes, auto_apply(pid)) if wave_only
+                       else publish(client, dn, changes, auto_apply(pid), t.get("wave_dept_id")))
+                if t.get("xml_on"):
+                    try:
+                        write_phone_file(slug)
+                    except Exception as e:
+                        res["errors"].append({"Contact": "Desk phones", "Number": "-", "Action": "file", "Error": str(e)[:160]})
+                st.session_state[f"result::{slug}"] = res
+                st.session_state.pop(f"pending::{slug}", None)
+                st.session_state.pop(f"contacts::{id(client)}::wave{wdept}" if wave_only else f"contacts::{id(client)}::{dn}", None)
+                st.session_state["up_gen"] = st.session_state.get("up_gen", 0) + 1
+                st.session_state["ed_gen"] = st.session_state.get("ed_gen", 0) + 1
+                st.rerun()
+
+    # ---------------------------------------------------- 04 phone setup
+    with st.container(key="card-setup"):
+        section_header("04", "Your desk phones", "How your desk phones get this contact list")
+        if t.get("xml_on") and not as_admin:
+            st.success("Your Wave app and desk phones use this one contact list. Desk phones pick up changes on their "
+                       "next download (about every 2 hours).")
+            if t.get("xml_show"):
+                with st.expander("Desk-phone download settings"):
+                    customer_download_settings(slug)
+        if as_admin:
+            with st.expander("Desk-phone settings (admin)", expanded=False):
+                phone_download_panel(slug, key=f"tv::{slug}")
+        elif not t.get("xml_on"):
+            st.caption("Your contacts appear in the Wave app automatically. Your desk phones are set up by "
+                       f"{brand_of(slug)['name']} support – {support_line(brand_of(slug))}.")
+
+    # hero last so the stepper reflects this run
+    steps = [("Prepare", "done" if pending or result else "active"),
+             ("Review", "done" if result and not pending else ("active" if pending else "")),
+             ("Publish", "done" if result and not pending else "")]
+    hero(hero_slot, f"{brand_of(slug)['name']} · {name} · {'admin view' if as_admin else 'connected'}" if online
+         else f"{brand_of(slug)['name']} · {name} · offline",
+         "Your shared", "phone book", "Keep the contacts on your desk phones up to date – no support ticket needed.",
+         steps, online)
+
+    if not as_admin:
+        with st.sidebar:
+            sidebar_brand(brand_of(slug)["name"])
+            render_html(f'<div class="pe-status">Company<b>{esc(name)}</b></div>'
+                        f'<div class="pe-status">Phone system<b><span class="d{"" if online else " off"}"></span>{"Online" if online else "Offline"}</b></div>'
+                        f'<div class="pe-status">Contacts<b>{len(contacts)}</b></div>')
+            st.write("")
+            st.caption(f"Questions? {brand_of(slug)['name']}: {support_line(brand_of(slug))}")
+            if st.button("Log out", **FULL_WIDTH):
+                st.session_state.clear()
+                st.rerun()
+
+
+def sidebar_brand(label=None):
+    render_html(f'<div class="pe-brand"><div class="pe-logo">{ICON_BOOK}</div><div><div class="n">Phone Book Manager</div>'
+                f'<div class="tg">{esc(label or BRAND)}</div></div></div>')
+
+
+# ============================================================ admin view
+def ldap_esc(v: str) -> str:
+    """Escape a value for use inside an LDAP filter."""
+    return "".join({"\\": r"\5c", "(": r"\28", ")": r"\29", "*": r"\2a"}.get(ch, ch) for ch in str(v))
+
+
+def ldap_settings(prefix: str, pid: str, dept: str | None = None) -> dict:
+    p = pbxs().get(pid, {})
+    host = p.get("ldap_server") or urlparse(_url(p)).hostname or "your-pbx"
+    if dept:
+        # Department method (Richard's standard): one shared LDAP tree, each phone filters on its customer's department
+        d = ldap_esc(dept)
+        return {
+            "host": host, "port": str(p.get("ldap_port", 389)), "tls": p.get("ldap_tls") or "StartTLS",
+            "base": f"ou=pbx,{BASE_DN}",
+            "user": p.get("bind_dn", f"cn=admin,{BASE_DN}"),
+            "password": p.get("bind_password", ""),
+            "name_filter": f"(&(Department={d})(CallerIDName=%))",
+            "number_filter": f"(&(Department={d})(AccountNumber=%))",
+            "name_attr": "CallerIDName",
+            "number_attr": "AccountNumber",
+            "display": "%CallerIDName",
+            "dept": dept,
+        }
+    return {
+        "host": host, "port": str(p.get("ldap_port", 389)), "tls": p.get("ldap_tls_book") or "LDAP",
+        "base": dn_for(prefix),
+        "user": p.get("bind_dn", f"cn=admin,{BASE_DN}"),
+        "password": p.get("bind_password", ""),
+        "name_filter": "(|(CallerIDName=%)(FirstName=%)(LastName=%)(Department=%))",
+        "number_filter": "(|(AccountNumber=%)(MobileNumber=%)(HomeNumber=%))",
+        "name_attr": "CallerIDName Department",
+        "number_attr": "AccountNumber MobileNumber HomeNumber",
+        "display": "%CallerIDName",
+    }
+
+
+TLS_YEALINK = {"LDAP": 0, "STARTTLS": 1, "LDAPS": 2}   # Yealink ldap.tls_mode: 0 LDAP, 1 LDAP TLS Start, 2 LDAPS
+
+
+def settings_table(rows):
+    body = "".join(f"<tr><td>{esc(k)}</td><td><code>{esc(v)}</code></td></tr>" for k, v in rows)
+    render_html(f'<table class="pe-settings">{body}</table>')
+
+
+def toml_str(v: str) -> str:
+    v = str(v)
+    return f"'{v}'" if '"' in v or "\\" in v else f'"{v}"'
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _pbx_status(pid, key):
+    """(online, {dn: count}, error) – cached for a minute so the admin pages stay quick."""
+    client = get_client(pid)
+    if client is None:
+        return False, {}, "not set up"
+    try:
+        return True, client.phonebook_counts(), ""
+    except Exception as e:
+        if "Paused" in str(e) or getattr(e, "status", None) in (-37, -121, -45, -68):
+            return False, {}, str(e)[:250]
+        try:  # one fresh retry – covers an expired PBX session or a network blip
+            if hasattr(client, "auth"):
+                client.cookie = None
+            return True, client.phonebook_counts(), ""
+        except Exception as e2:
+            return False, {}, str(e2)[:250]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _root_extensions(pid, key):
+    """Extensions sitting in the top-level department of a SHARED PBX – their Wave users can see every customer."""
+    client = get_client(pid)
+    if client is None or not hasattr(client, "list_departments"):
+        return []
+    try:
+        depts = client.list_departments()
+        if len([d for d in depts if d["id"] != 1]) < 2:   # not shared – nothing to flag
+            return []
+        return [u for u in client.list_extension_users() if u["department_id"] == 1]
+    except Exception:
+        return []
+
+
+def root_extensions(pid):
+    p = pbxs().get(pid, {})
+    return _root_extensions(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
+                                  VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
+
+
+def pbx_status(pid):
+    p = pbxs().get(pid, {})
+    return _pbx_status(pid, (p.get("url"), p.get("username"), p.get("password"), p.get("endpoint"), p.get("mock"),
+                             VERSION, st.session_state.get("status_gen", 0) + _global_gen()))
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _dept_list(pid, key):
+    return get_client(pid).list_departments()
+
+
+def dept_list(pid):
+    try:
+        return _dept_list(pid, (VERSION, st.session_state.get("dept_gen", 0)))
+    except Exception:
+        return []
+
+
+def _apply_if(pid, client):
+    if auto_apply(pid):
+        try:
+            client.apply_changes()
+        except Exception:
+            pass
+
+
+def _extension_mover(slug, client, pid, d, users, dmap):
+    members = [u for u in users if u["department_id"] == d["id"]]
+    with st.expander(f"Extensions in {d['name']} ({len(members)})"):
+        if members:
+            st.caption(", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(members, key=lambda x: x["extension"])))
+        rng = st.text_input("Move extensions into this department", placeholder="e.g. 2000-2010, 2015", key=f"wext::{slug}")
+        want = wv.parse_extensions(rng)
+        found = [u for u in users if u["extension"] in want]
+        if want:
+            others = [u for u in found if u["department_id"] not in (1, d["id"])]
+            st.caption(f"{len(found)} of {len(want)} extension(s) found on this PBX."
+                       + (f" {len(others)} are currently in another customer's department: "
+                          + ", ".join(f"{u['extension']} ({dmap.get(u['department_id'], {}).get('name', '?')})" for u in others) if others else ""))
+        if st.button("Move them", key=f"wmove::{slug}", disabled=not found):
+            client.move_users_to_department([u["user_id"] for u in found], d["id"])
+            _apply_if(pid, client)
+            st.success(f"Moved {len(found)} extension(s) into {d['name']}.")
+
+
+def wave_panel(slug: str, t: dict):
+    """Link a customer's phone book to their PBX department so Wave shows only their contacts."""
+    pid = tenant_pbx(slug)
+    client = get_client(pid)
+    dn = dn_for(t.get("phonebook", slug))
+    render_html('<div class="pe-section" style="margin-top:14px"><div class="badge">W</div><div><div class="t">Wave contacts</div>'
+                '<div class="s">Mirror this phone book into the customer\'s department so their Wave app shows only their contacts</div></div></div>')
+    if client is None:
+        st.caption("This customer's phone system isn't set up.")
+        return
+    try:
+        depts = client.list_departments()
+    except Exception as e:
+        st.error(f"Couldn't read departments from the PBX: {e}")
+        return
+    dmap = {d["id"]: d for d in depts}
+    linked = t.get("wave_dept_id")
+    if st.session_state.get("wave_done"):
+        msg, errs = st.session_state.pop("wave_done")
+        st.success(msg)
+        for e in errs[:10]:
+            st.caption(f"⚠ {e}")
+
+    if t.get("wave_only") and linked and int(linked) in dmap:
+        d = dmap[int(linked)]
+        try:
+            users = client.list_extension_users()
+            n_wave = len(client.list_external(d["id"]))
+        except Exception as e:
+            users, n_wave = [], "?"
+            st.error(str(e))
+        members = [u for u in users if u["department_id"] == d["id"]]
+        par = dmap.get(d["father_id"]) if d["father_id"] not in (0, 1) else None
+        st.info(f"**Department method** – {(par['name'] + ' → ') if par else ''}**{d['name']}** · {len(members)} extension(s) · "
+                f"{n_wave} contact(s). One contact list for their Wave app and (once set up) their desk phones.")
+        if d["policy_id"] != 3 or (par and par["policy_id"] != 3):
+            st.warning("Set Contact Privileges to 'Department & Sub-Department Contacts' on the PBX (Contacts → Department "
+                       "Management) – at the moment this customer can see other customers' contacts.")
+        _extension_mover(slug, client, pid, d, users, dmap)
+        return
+
+    if linked and int(linked) in dmap:
+        d = dmap[int(linked)]
+        try:
+            users = client.list_extension_users()
+            n_wave = len(client.list_external(d["id"]))
+        except Exception as e:
+            users, n_wave = [], "?"
+            st.error(str(e))
+        members = [u for u in users if u["department_id"] == d["id"]]
+        st.success(f"Linked to department **{d['name']}** · {len(members)} extension(s) · {n_wave} Wave contact(s). "
+                   "Every publish now updates their Wave contacts too.")
+        if d["policy_id"] != 3:
+            st.warning("This department's Contact Privileges aren't 'Department & Sub-Department Contacts', so its users may see "
+                       "other customers. Change it on the PBX: Contacts → Department Management → edit.")
         c1, c2 = st.columns(2)
         with c1:
-            num("users_number", "Number of users")
+            if st.button("Sync to Wave now", key=f"wsync::{slug}", **FULL_WIDTH):
+                with st.spinner("Updating Wave contacts…"):
+                    r = wv.sync(client, d["id"], client.list_contacts(dn))
+                    _apply_if(pid, client)
+                st.success(f"Wave: {r['added']} added, {r['updated']} updated, {r['removed']} removed, {r['same']} already right.")
+                for e in r["errors"][:10]:
+                    st.caption(f"⚠ {e}")
         with c2:
-            num("users_configured", "Users configured")
-        txt("ddi_range", "Extensions / DDI range", placeholder="e.g. 201–206 / 01743 123450–59")
-        multi("features", "Features configured", FEATURES)
-        txt("features_other", "Other features", placeholder="Optional")
-        if building():
-            c1, c2 = st.columns([1.3, 1])
-            with c1:
-                one("porting", "Number porting", PORTING)
-            with c2:
-                if F.get("porting") in ("Port date confirmed", "Ported"):
-                    pd_cur = F.get("port_date")
-                    v = st.date_input("Port date", value=date.fromisoformat(pd_cur) if pd_cur else None,
-                                      format="DD/MM/YYYY", key=wkey("port_date"))
-                    F["port_date"] = v.isoformat() if v else ""
-        extensions_editor()
-        area("serials", "Other equipment serials / MAC addresses", placeholder="One per line (optional)", height=80)
-
-
-# =====================================================================
-#  STAGE 1 — REMOTE BUILD SHEET
-# =====================================================================
-def build_problems():
-    p = []
-    if not (F.get("customer_name") or "").strip():
-        p.append("Customer / business name")
-    if not F.get("covered"):
-        p.append("What's being built")
-    if not DEMO and not is_linked(ss.job):
-        p.append("Link to a Zoho customer")
-    return p
-
-
-def build_sheet_rest():
-    covered = F.get("covered") or []
-    n = 2
-    if "Phone system" in covered:
-        phones_card(n)
-        n += 1
-    if "Broadband & network" in covered:
-        count = max(1, int(F.get("bb_count") or 1))
-        for i in range(count):
-            broadband_line(i, count, n)
-        if st.button("Add another broadband line", icon=":material/add:", key=wkey("bb_add"), **FULL):
-            F["bb_count"] = count + 1
-            st.rerun()
-        n += 1
-
-    with st.container(key="card-s5"):
-        section_header(f"{n:02d}", "Build checklist & notes for the installer")
-        multi("build_checks", "Done in the build", BUILD_CHECKS)
-        area("work_done", "Build notes / anything the installer needs to know",
-             placeholder="e.g. Reception DECT base goes in the comms cupboard; port due 12th; "
-                         "customer wants hunt group 1 to ring 3 phones first", save=True)
-        one("build_ready", "Ready for the install?", ["Yes", "Not yet"])
-        if F.get("build_ready") == "Not yet":
-            st.caption(":orange[You can still complete the build to save it — the install sheet will show it's not ready.]")
-
-    with st.container(key="card-s6"):
-        section_header(f"{n + 1:02d}", "Complete build", "Saved to the customer's Zoho account for the installer")
-        linked = is_linked(ss.job)
-        rmod, _rid = job_record(ss.job)
-        st.markdown(
-            "When you press **Complete build**:\n"
-            "- the build (kit, extension list, broadband and Wi-Fi details) is saved to the customer's Zoho account\n"
-            "- an internal *System Build Sheet* PDF and a note are added to the account (no passwords in the note or PDF)\n"
-            + (f"- **{BUILD_FIELD.replace('_', ' ')}** is stamped with today's date on the account, ready for a Zoho workflow\n"
-               if rmod == "Accounts" else "")
-            + "- whoever opens the install job for this customer — engineer or subbie — gets it all filled in")
-        if not linked and not DEMO:
-            st.caption(":orange[Link this build to the Zoho customer first (top of the page).]")
-        issues = build_problems()
-        if issues:
-            render_html("<div style='margin:6px 0 4px;color:var(--muted);font-size:.8rem'>Still needed:</div>"
-                        + "".join(chip(i, "warn") for i in issues))
-        c1, c2 = st.columns([1, 1.6])
-        with c1:
-            st.download_button("Preview build sheet", data=lambda: build_pdf(_pdf_fields(), B(), "build"),
-                               file_name=f"{F.get('job_no')}-build-preview.pdf", mime="application/pdf",
-                               icon=":material/visibility:", on_click="ignore", **FULL)
-        with c2:
-            if st.button("Complete build", type="primary", icon=":material/task_alt:", disabled=bool(issues), **FULL):
-                do_build()
+            if st.button("Unlink (keeps Wave contacts)", key=f"wunlink::{slug}", **FULL_WIDTH):
+                save(lambda dd: [dd["tenants"][slug].pop(k, None) for k in ("wave_dept_id", "wave_dept_name")], f"Unlink Wave for {slug}")
                 st.rerun()
-    save_draft()
+        with st.expander("Switch to the department method (recommended)"):
+            st.caption(f"Copies their phone book into **{d['name']}** one last time, then the department becomes their only contact "
+                       f"list (Wave and desk phones). Their old phone book ({dn}) is left on the PBX untouched – re-point their "
+                       "desk phones using Phone settings, then you can delete it on the PBX.")
+            if st.button("Switch now", key=f"wswitch::{slug}"):
+                with st.spinner("Copying…"):
+                    r = wv.sync(client, d["id"], client.list_contacts(dn))
+                    _apply_if(pid, client)
+                save(lambda dd: dd["tenants"][slug].update(wave_only=True), f"Switch {slug} to the department method")
+                st.session_state["wave_done"] = (f"{t.get('name', slug)} now uses the department method – {r['added']} added, "
+                                                 f"{r['updated']} updated, {r['same']} already there.", r["errors"])
+                st.rerun()
+        _extension_mover(slug, client, pid, d, users, dmap)
+        return
+
+    if linked:
+        st.warning("The department this customer was linked to no longer exists on the PBX – link it again below.")
+    choices = [d for d in depts if d["id"] != 1]
+    new_name = wv.dept_name_for(t.get("name", slug))
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())
+    guess = next((d["id"] for d in choices if norm(d["name"]) in (norm(t.get("name", "")), norm(slug), norm(new_name))), "new")
+    opts = ["new"] + [d["id"] for d in choices]
+    pick = st.selectbox("Their department on the PBX", opts, index=opts.index(guess),
+                        format_func=lambda k: f"➕ Create a new department: {new_name}" if k == "new"
+                        else f"{dmap[k]['name']} ({dmap[k]['users']} member{'s' if dmap[k]['users'] != 1 else ''})",
+                        key=f"wpick::{slug}")
+    if st.button("Preview", key=f"wprev::{slug}"):
+        try:
+            book = client.list_contacts(dn)
+            existing = [] if pick == "new" else client.list_external(int(pick))
+            st.session_state[f"wpv::{slug}"] = {"pick": pick, "pv": wv.merge_preview(book, existing), "book": len(book)}
+        except Exception as e:
+            st.error(str(e))
+    pvs = st.session_state.get(f"wpv::{slug}")
+    if pvs and pvs["pick"] == pick:
+        pv = pvs["pv"]
+        st.info(
+            (f"New department **{new_name}** will be created (only its own members can see it). " if pick == "new" else
+             f"**{dmap[int(pick)]['name']}** has {pv['wave_before']} Wave contact(s) now. ")
+            + (f"{len(pv['to_book'])} of them aren't in the phone book yet and will be **added to it** – nothing is deleted. " if pv["to_book"] else "")
+            + (f"{len(pv['dupes'])} duplicate number(s) will be tidied up. " if pv["dupes"] else "")
+            + f"Afterwards the phone book has **{pv['book_after']}** contacts and Wave will match it exactly.")
+        if st.button("Link & sync now", type="primary", key=f"wgo::{slug}"):
+            with st.spinner("Linking…"):
+                try:
+                    dept_id = client.add_department(new_name) if pick == "new" else int(pick)
+                    errs = []
+                    for c in pv["to_book"]:
+                        try:
+                            client.add_contact(dn, c)
+                        except Exception as e:
+                            errs.append(f"{c['calleridname']} ({c['accountnumber']}): {e}")
+                    client.refresh_phonebook(dn)
+                    r = wv.sync(client, dept_id, client.list_contacts(dn))
+                    _apply_if(pid, client)
+                    dname = new_name if pick == "new" else dmap[int(pick)]["name"]
+                    save(lambda dd: dd["tenants"][slug].update(wave_dept_id=dept_id, wave_dept_name=dname), f"Link {slug} to Wave department {dname}")
+                    st.session_state.pop(f"wpv::{slug}", None)
+                    st.session_state.pop(f"contacts::{id(client)}::{dn}", None)
+                    st.session_state["wave_done"] = (f"Linked to {dname}. Phone book +{len(pv['to_book'])}; Wave: {r['added']} added, "
+                                                     f"{r['updated']} updated, {r['removed']} tidied.", errs + r["errors"])
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Couldn't link: {e}")
+    if st.session_state.get("wave_done"):
+        msg, errs = st.session_state.pop("wave_done")
+        st.success(msg)
+        for e in errs[:10]:
+            st.caption(f"⚠ {e}")
 
 
-def built_panel(b):
-    """Stage 2: read-only summary of what was built, for the installer on site."""
-    meta, bf = b.get("_meta") or {}, b.get("F") or {}
-    when = ""
+def phone_setup_panel(slug: str, admin: bool, key: str):
+    """Yealink / Grandstream LDAP settings for one customer. Customers never see the LDAP password."""
+    t = tenants().get(slug, {})
+    pid = tenant_pbx(slug)
+    dept_mode = bool(t.get("wave_only"))
+    if dept_mode and not t.get("wave_dept_name"):
+        st.warning("This customer isn't linked to a department yet.")
+        return
+    s = ldap_settings(t.get("phonebook", slug), pid, dept=t.get("wave_dept_name") if dept_mode else None)
+    label = t.get("name", slug)
+    if dept_mode and admin:
+        st.warning("**Hold – not for customer handsets yet.** These settings work, but the phone still logs in with the PBX's "
+                   "master LDAP login, and the department filter isn't a security control (a customer could change it and see "
+                   "other customers). Roll out once restricted per-customer LDAP logins are sorted.")
+    if admin:
+        st.caption(f"Phone system: {pbx_label(pid)}")
+        show_pw = st.toggle("Show LDAP password", value=False, key=f"{key}::pw") if s["password"] else False
+        pw_txt = s["password"] if show_pw else ("•••••••• (LDAP root password)" if s["password"]
+                                                else "LDAP Root Password from this PBX's LDAP Server page")
+        pw_copy = s["password"] if show_pw else "<LDAP password>"
+    elif not dept_mode and pbxs().get(pid, {}).get("show_ldap_password") and s["password"]:
+        show_pw = True   # switched on per PBX by an admin (Phone systems tab)
+        pw_txt = pw_copy = s["password"]
+    else:
+        show_pw = False
+        b = brand_of(slug)
+        pw_txt = f"Set by {b['name']} support – {support_line(b)}"
+        pw_copy = f"(ask {b['name']} support)"
+    tls_yl = {"STARTTLS": "LDAP TLS Start", "LDAPS": "LDAPS"}.get(str(s["tls"]).upper(), "LDAP")
+    yealink = [
+        ("LDAP Enable", "ON"), ("LDAP Label", label),
+        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
+        ("LDAP TLS Mode", tls_yl), ("LDAP Server Address", s["host"]), ("Port", s["port"]),
+        ("LDAP Username", s["user"]), ("LDAP Password", pw_txt), ("LDAP Base", s["base"]),
+        ("Max Hits", "50"), ("LDAP Name Attributes", s["name_attr"]),
+        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Display Name", s["display"]),
+        ("Protocol", "Version 3"), ("LDAP Lookup for Incoming Call", "ON"),
+    ]
+    grandstream = [
+        ("Connection Mode", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
+        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
+        ("LDAP Number Filter", s["number_filter"]), ("LDAP Name Filter", s["name_filter"]),
+        ("LDAP Version", "Version 3"), ("LDAP Name Attributes", s["name_attr"]),
+        ("LDAP Number Attributes", s["number_attr"]), ("LDAP Displaying Name Attributes", "CallerIDName"),
+        ("Max Hits", "50"), ("LDAP Lookup for Incoming Call", "Yes"),
+    ]
+
+    dp750 = [
+        ("LDAP Protocol", s["tls"]), ("Server Address", s["host"]), ("Port", s["port"]),
+        ("Base DN", s["base"]), ("User Name", s["user"]), ("Password", pw_txt),
+        ("First Name Attribute", "CallerIDName"), ("Last Name Attribute", "LastName"),
+        ("Work Number Attribute", "AccountNumber"), ("Mobile Number Attribute", "MobileNumber"),
+        ("Home Number Attribute", "HomeNumber"),
+        ("LDAP Filter", "(AccountNumber=*)"),
+        ("LDAP Name Attributes", s["name_attr"]), ("LDAP Number Attributes", s["number_attr"]),
+        ("LDAP Name Filter", s["name_filter"]), ("LDAP Number Filter", s["number_filter"]),
+        ("LDAP Display Name", s["display"]), ("LDAP Version", "Version 3"),
+        ("Max. Hits", "50"), ("Search Timeout", "30"), ("LDAP Lookup", "Incoming and outgoing calls"),
+    ]
+
+    def as_text(rows):
+        return "\n".join(f"{k}: {pw_copy if k in ('LDAP Password', 'Password') else v}" for k, v in rows)
+
+    names_ = ["Yealink", "Grandstream GRP26", "Grandstream DP750 / DP752 (DECT)"] + (["Grandstream download (XML)"] if admin else [])
+    tabs_ = st.tabs(names_)
+    ty, tg, td = tabs_[:3]
+    if admin:
+        with tabs_[3]:
+            phone_download_panel(slug, key)
+    with ty:
+        st.caption("On the phone's web page: **Directory → LDAP**. Fill in these fields, leave anything else as it is, press Confirm.")
+        settings_table(yealink)
+        st.caption("Then **Directory → Settings**: move LDAP into the enabled Directory list and into *Search Source List in Dialing*.")
+        with st.expander("Copy all as text"):
+            st.code(as_text(yealink), language="text")
+        if admin:
+            with st.expander("Yealink auto-provisioning (.cfg) lines"):
+                st.code("\n".join([
+                    "ldap.enable = 1", f"ldap.name_filter = {s['name_filter']}", f"ldap.number_filter = {s['number_filter']}",
+                    f"ldap.tls_mode = {TLS_YEALINK.get(str(s['tls']).upper(), 0)}", f"ldap.host = {s['host']}", f"ldap.port = {s['port']}",
+                    f"ldap.base = {s['base']}", f"ldap.user = {s['user']}", f"ldap.password = {pw_copy}",
+                    "ldap.max_hits = 50", f"ldap.name_attr = {s['name_attr']}", f"ldap.numb_attr = {s['number_attr']}",
+                    f"ldap.display_name = {s['display']}", "ldap.version = 3", "ldap.call_in_lookup = 1", "ldap.ldap_sort = 1",
+                ]), language="ini")
+    with tg:
+        st.caption("On the phone's web page: **Phonebook → LDAP**. Fill in these fields and Save & Apply.")
+        settings_table(grandstream)
+        with st.expander("Copy all as text"):
+            st.code(as_text(grandstream), language="text")
+    with td:
+        st.caption("On the **DP750/DP752 base station's** web page: **Phonebook → Global Phonebook LDAP Settings**. "
+                   "The DP720 handsets search through the base. Needs base firmware 1.0.2.16 or later.")
+        settings_table(dp750)
+        st.caption("Easy to miss on the DP750: **User Name and Password must be filled in** (these PBXs don't allow anonymous "
+                   "LDAP), and the **Server Address is just the IP** – no ldap:// in front, no port on the end. "
+                   "After saving, reboot the base, then on a handset: Menu → Phonebook → LDAP → search.")
+        with st.expander("Copy all as text"):
+            st.code(as_text(dp750), language="text")
+    if str(s["tls"]).upper() in ("STARTTLS", "LDAPS"):
+        st.caption("Encrypted LDAP: the PBX uses our private certificate (SY Comms GCC6010 Private CA). If a phone won't connect "
+                   "with encryption on, upload that CA certificate to the phone's trusted certificates first. Grandstream "
+                   "phones that don't offer StartTLS: use LDAP until we've tested them.")
+    if admin and dept_mode:
+        render_html(f'<div class="pe-note">Department method: every customer shares the Base <code>ou=pbx,dc=pbx,dc=com</code> '
+                    f'and the phone only searches department <b>{esc(s["dept"])}</b> (their Wave contacts plus their own '
+                    'extensions). Never send a customer the LDAP password.</div>')
+    elif admin:
+        render_html('<div class="pe-note">The <b>Base</b> keeps customers apart – each phone only searches its own '
+                    '<code>ou=…</code>. Never give a customer\'s phone <code>dc=pbx,dc=com</code> or <code>ou=pbx</code> '
+                    '(that shows every tenant). The LDAP password is the PBX\'s master LDAP login – it is never shown in '
+                    'the customer portal. Phones on the PBX\'s own LAN can use its LAN address instead.</div>')
+    else:
+        render_html(f'<div class="pe-note">Searching on the phone: Directory → <b>{esc(label)}</b> → type part of a name, '
+                    'company or number. Incoming calls from numbers in your phone book show the contact\'s name.</div>')
+
+
+
+# ============================================================ desk-phone XML phone books (download)
+def phone_files_url() -> str:
     try:
-        when = datetime.fromisoformat(meta.get("built_at")).strftime("%d/%m/%Y %H:%M")
+        return str((store_data()[0] or {}).get("phones", {}).get("url", "")).strip().rstrip("/")
     except Exception:
-        pass
-    with st.container(key="card-built"):
-        section_header("✓", "What's been built",
-                       f"Built by {meta.get('built_by') or '—'}{' · ' + when if when else ''} · {bf.get('job_no') or ''}")
-        st.caption("The sheet below is already filled in from the build — check it on site and update anything that's changed.")
-        facts = []
-        cov = bf.get("covered") or []
-        if "Phone system" in cov:
-            hm = bf.get("handset_models") or "—"
-            facts.append(f"**Phones:** {bf.get('platform') or '—'} · {bf.get('handsets_required') or 0} × {hm} handsets"
-                         + (f" · {bf.get('handsets_provisioned')} provisioned" if bf.get("handsets_provisioned") else ""))
-            if bf.get("software_name"):
-                facts.append(f"**Software:** {bf['software_name']}")
-            if bf.get("porting"):
-                pdt = ""
-                if bf.get("port_date"):
+        return ""
+
+
+def _phone_host(url: str) -> str:
+    return re.sub(r"^https?://", "", url or "").rstrip("/")
+
+
+def tenant_contacts(slug: str) -> list[dict]:
+    """The customer's current contact list, straight from the PBX (department or phone book)."""
+    t = tenants().get(slug, {})
+    client = get_client(tenant_pbx(slug))
+    if t.get("wave_only") and t.get("wave_dept_id"):
+        seen, out = set(), []
+        for w in client.list_external(int(t["wave_dept_id"])):
+            c = wv.from_wave(w)
+            if c["accountnumber"] and c["accountnumber"] not in seen:
+                seen.add(c["accountnumber"])
+                out.append(c)
+        return out
+    return client.list_contacts(dn_for(t.get("phonebook", slug)))
+
+
+def write_phone_file(slug: str, contacts=None) -> int | None:
+    """Rewrite phones/<slug>.xml if this customer has desk-phone downloads on. Returns the contact count."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    if not (stor and t.get("xml_on")):
+        return None
+    contacts = tenant_contacts(slug) if contacts is None else contacts
+    xml = pb.to_grandstream_xml(contacts, group=t.get("name", slug))
+    stor.put_file(f"phones/{slug}.xml", xml, f"Desk-phone phone book for {slug}")
+    stor.put_file(f"phones/{slug}.yealink.xml", pb.to_yealink_xml(contacts), f"Desk-phone phone book for {slug} (Yealink)")
+    return xml.count("<Contact>")
+
+
+def set_phone_login(slug: str, on: bool) -> str | None:
+    """Create (or replace) / remove the customer's desk-phone download login. Returns the new password."""
+    stor = get_store()
+    raw = stor.get_file("phones/index.json")
+    idx = json.loads(raw) if raw else {}
+    pw = None
+    if on:
+        pw = generate_password(16)
+        idx[slug] = {"h": hashlib.sha256(f"{slug}:{pw}".encode()).hexdigest(), "since": time.strftime("%Y-%m-%d")}
+        enc = stor.crypto.enc(pw)
+        save(lambda d: d["tenants"][slug].update(xml_on=True, xml_pw=enc), f"Desk-phone download login for {slug}")
+    else:
+        idx.pop(slug, None)
+        save(lambda d: [d["tenants"][slug].pop(k, None) for k in ("xml_on", "xml_pw", "xml_show")], f"Desk-phone downloads off for {slug}")
+        stor.delete_file(f"phones/{slug}.xml", f"Remove desk-phone phone book for {slug}")
+        stor.delete_file(f"phones/{slug}.yealink.xml", f"Remove desk-phone phone book for {slug} (Yealink)")
+    stor.put_file("phones/index.json", json.dumps(idx, indent=2, sort_keys=True), f"Desk-phone logins ({slug})")
+    return pw
+
+
+
+def download_rows(slug: str, pw: str):
+    base = phone_files_url()
+    host = _phone_host(base)
+    gs = [("Phonebook XML Download", "HTTPS"), ("HTTP/HTTPS User Name", slug), ("HTTP/HTTPS Password", pw),
+          ("Phonebook XML Path / Download Server", f"{host}/{slug}"), ("Phonebook Download Interval", "2 hours (120 min)"),
+          ("Remove Manually-edited Entries on Download", "Yes")]
+    yl = [("Remote URL", f"{base}/{slug}/{pw}/yealink.xml"), ("Display Name", tenants().get(slug, {}).get("name", slug)),
+          ("Incoming/Outgoing Call Lookup", "ON"), ("Update Time Interval (Seconds)", "7200")]
+    return gs, yl
+
+
+def show_download_settings(slug: str, pw: str, key: str):
+    gs, yl = download_rows(slug, pw)
+    tg, ty = st.tabs(["Grandstream", "Yealink"])
+    with tg:
+        st.caption("Phone web page → **Phonebook → Phonebook Management**. Fill these in, Save & Apply, then press **Download** once.")
+        settings_table(gs)
+    with ty:
+        st.caption("Phone web page → **Directory → Remote Phone Book** → line 1. Fill these in and press **Confirm**. "
+                   "(Yealink has no login box, so the password is part of the address – treat the address like a password.)")
+        settings_table(yl)
+
+
+def customer_download_settings(slug: str):
+    """Customer's own view of their phone's download settings (only when admin allows it)."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    base = phone_files_url()
+    try:
+        pw = stor.crypto.dec(t.get("xml_pw", "")) if stor else ""
+    except Exception:
+        pw = ""
+    if not (base and pw):
+        st.caption("Ask support for your desk-phone settings.")
+        return
+    show_download_settings(slug, pw, key=f"cust::{slug}")
+    st.caption("These settings only open your own phone book – keep them to yourself.")
+
+
+def refresh_phone_files_for_depts(pid, dept_ids):
+    """After contacts are changed directly in a department, rebuild the desk-phone file of any customer using it."""
+    done = []
+    for s_, t_ in tenants().items():
+        if tenant_pbx(s_) == pid and t_.get("xml_on") and t_.get("wave_dept_id") and int(t_["wave_dept_id"]) in {int(d) for d in dept_ids}:
+            try:
+                write_phone_file(s_)
+                done.append(t_.get("name", s_))
+            except Exception:
+                pass
+    return done
+
+
+def convert_to_downloads(slug: str) -> str:
+    """Old LDAP phone book → department (Wave) contacts + desk-phone downloads. The old ou=… book is left on the PBX."""
+    t = tenants().get(slug, {})
+    pid = tenant_pbx(slug)
+    client = get_client(pid)
+    msgs = []
+    if not t.get("wave_only"):
+        contacts = client.list_contacts(dn_for(t.get("phonebook", slug)))
+        dept_id, dept_name = t.get("wave_dept_id"), t.get("wave_dept_name")
+        if not dept_id:
+            want = wv.dept_name_for(t.get("name", slug))
+            existing = next((d for d in client.list_departments() if d["id"] != 1
+                             and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want.lower())), None)
+            dept_id = existing["id"] if existing else client.add_department(want, 3, 1)
+            dept_name = existing["name"] if existing else want
+            msgs.append(f"department {dept_name} {'linked' if existing else 'created'}")
+        r = wv.sync(client, int(dept_id), contacts)
+        _apply_if(pid, client)
+        msgs.append(f"{len(contacts)} contacts copied into their Wave contacts ({r['added']} new, {r['updated']} updated)")
+        save(lambda d: d["tenants"][slug].update(wave_only=True, wave_dept_id=int(dept_id), wave_dept_name=dept_name),
+             f"Convert {slug} to Wave + desk-phone downloads")
+    if phone_files_url():
+        if not tenants().get(slug, {}).get("xml_on"):
+            set_phone_login(slug, True)
+        n = write_phone_file(slug)
+        msgs.append(f"desk-phone file ready ({n} contacts)")
+    else:
+        msgs.append("set up the download service address (Desk phones tab) to finish")
+    return "; ".join(msgs)
+
+def phone_download_panel(slug: str, key: str):
+    """Admin: settings for the phone's 'Phonebook XML Download' – each customer gets their own login."""
+    t = tenants().get(slug, {})
+    stor = get_store()
+    base = phone_files_url()
+    st.caption("The phones download this customer's own phone book (their Wave contacts) every 2 hours, with a login that only "
+               "opens this customer's file.")
+    if not stor:
+        st.warning("Needs the data store.")
+        return
+    if not base:
+        st.info("Set up the download service once (see **How to → Desk-phone downloads**), then paste its address here.")
+        u = st.text_input("Download service address", placeholder="https://phonebook.sycomms.workers.dev", key=f"pfu::{key}")
+        if st.button("Save address", key=f"pfus::{key}", disabled=not u.strip().startswith("https://")):
+            save(lambda d: d.setdefault("phones", {}).update(url=u.strip().rstrip("/")), "Desk-phone download service address")
+            st.rerun()
+        return
+    if t.get("_src") != "store":
+        st.caption("This customer is set in Secrets – move them to the data store to use downloads.")
+        return
+    if st.session_state.get(f"pfmsg::{slug}") and not t.get("xml_on"):
+        st.error(st.session_state.pop(f"pfmsg::{slug}"))
+    if not t.get("xml_on"):
+        if st.button("Turn on desk-phone downloads for this customer", type="primary", key=f"pfon::{key}"):
+            try:
+                with st.spinner("Creating their login and phone book file…"):
+                    set_phone_login(slug, True)
+                    n = write_phone_file(slug)
+                st.session_state[f"pfmsg::{slug}"] = f"Done – {n} contacts in their phone book file."
+            except Exception as e:
+                st.session_state[f"pfmsg::{slug}"] = f"Couldn't finish turning on downloads: {e}"
+            st.rerun()
+        return
+    if st.session_state.get(f"pfmsg::{slug}"):
+        st.success(st.session_state.pop(f"pfmsg::{slug}"))
+    try:
+        pw = stor.crypto.dec(t.get("xml_pw", ""))
+    except Exception:
+        pw = ""
+    host = _phone_host(base)
+    show_download_settings(slug, pw or "(press New password)", key=key)
+    st.caption(f"Test in a browser: {base}/{slug}/phonebook.xml – log in as **{slug}** with the password above.")
+    show = st.toggle("Show these settings in the customer's portal (so they can set up their own phones)",
+                     value=bool(t.get("xml_show")), key=f"pfshow::{key}")
+    if show != bool(t.get("xml_show")):
+        save(lambda d: d["tenants"][slug].update(xml_show=show), f"Customer can see desk-phone settings: {slug} = {show}")
+        st.rerun()
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("Update their file now", key=f"pfup::{key}", **FULL_WIDTH):
+            try:
+                n = write_phone_file(slug)
+                st.session_state[f"pfmsg::{slug}"] = f"Phone book file updated – {n} contacts. Phones pick it up on their next download."
+            except Exception as e:
+                st.session_state[f"pfmsg::{slug}"] = f"Couldn't update the file: {e}"
+            st.rerun()
+    with c2:
+        if st.button("New password", key=f"pfpw::{key}", help="Old password stops working – update the phones", **FULL_WIDTH):
+            set_phone_login(slug, True)
+            st.session_state[f"pfmsg::{slug}"] = "New password set – update it on their phones."
+            st.rerun()
+    with c3:
+        if st.button("Turn off", key=f"pfoff::{key}", **FULL_WIDTH):
+            set_phone_login(slug, False)
+            st.rerun()
+
+
+def _bump_status():
+    st.session_state["status_gen"] = st.session_state.get("status_gen", 0) + 1
+
+
+def _once(key, render):
+    """Show something (e.g. a new password) until the admin clicks Done."""
+    info = st.session_state.get(key)
+    if info:
+        render(info)
+        if st.button("Done – I've copied this", key=f"done::{key}"):
+            st.session_state.pop(key, None)
+            st.rerun()
+
+
+
+def welcome_pack_button(login: str, pw: str, key: str):
+    """Download a branded 2-page welcome pack with the customer's login (and, optionally, their desk-phone settings)."""
+    t = tenants().get(login, {})
+    b = brand_of(login)
+    desk = None
+    if t.get("xml_on") and phone_files_url():
+        if st.checkbox("Include desk-phone settings (for customers who set up their own phones)", key=f"{key}::desk"):
+            try:
+                xml_pw = get_store().crypto.dec(t.get("xml_pw", ""))
+                desk = download_rows(login, xml_pw)
+            except Exception:
+                st.caption("Couldn't read their desk-phone settings – press New password on the Desk phones tab.")
+    try:
+        pdf = welcome.build_pdf(company=t.get("name", login), brand=b, login=login, password=pw,
+                                link=login_link(b.get("key", "sycomms")), desk_rows=desk, wave=True)
+        st.download_button("⬇ Download welcome pack (PDF)", pdf, type="primary", key=f"{key}::dl",
+                           file_name=f"Welcome pack - {re.sub(r'[^A-Za-z0-9 ._-]', '', t.get('name', login)).strip() or login}.pdf",
+                           mime="application/pdf")
+    except Exception as e:
+        st.caption(f"Couldn't build the welcome pack: {e}")
+
+def _login_card(info):
+    st.success(info["title"])
+    st.markdown("**Send these to the customer** (the password is only shown now):" if info.get("customer", True)
+                else "**Give these to your colleague** (the password is only shown now):")
+    st.code(f"{info.get('brand_name', 'Phone Book Manager')} phone book: {info.get('link') or app_url()}\n"
+            f"Username: {info['login']}\nPassword: {info['pw']}", language="text")
+    if info.get("customer", True) and info.get("login"):
+        welcome_pack_button(info["login"], info["pw"], key=f"wp::{info['login']}")
+    if info.get("snippet"):
+        st.markdown("**Add this to Secrets** (no data store set up yet), then save:")
+        st.code(info["snippet"], language="toml")
+
+
+HOW_TO = """
+#### How contacts work now (department method)
+Each customer has **one contact list**: the PBX's Company Contacts in their own (sub-)department.
+- **Wave** shows it automatically – department Contact Privileges keep customers apart.
+- **Desk phones** read the same contacts from the PBX's LDAP (Base `ou=pbx,dc=pbx,dc=com`) with a filter on their department,
+  e.g. `(&(Department=Rehal)(CallerIDName=%))` – their own extensions come back too.
+- Customers update it themselves in this app (CSV upload or edit), and that's the only import needed.
+
+#### Add a new phone system (PBX)
+1. Check you can sign in to the PBX web page and note the **username and password** – that web login is all the app needs.
+2. On the PBX: **System Settings → LDAP Server**: *Enable LDAP Server* ticked; **LDAP Phonebook → LDAP Settings → Display LDAP Contacts on Wave: OFF**.
+3. Here: **Phone systems → Add a phone system** → name, WAN IP, web login, LDAP root password → **Test & save**.
+4. If it fails with *wrong username or password*, stop and check – repeated failures can lock the PBX login.
+
+#### Add a customer
+1. **Add customer** → phone system → brand → company name. Leave *Department method* and *Company department with a sub-department* on.
+2. Check the two names (e.g. `Rehal_Autohaus` → `Rehal`). The sub-department name is what the desk phones filter on, so it must be unique on that PBX.
+3. Type their extensions (e.g. `1015-1018`) – they're moved into the sub-department.
+4. **Create customer** – the app creates both departments with *Department & Sub-Department Contacts*, moves the extensions,
+   applies changes and gives you a login to send the customer.
+
+#### Customers already on the PBX (no login yet)
+**Departments** tab → pick the PBX → check the table (⚠ = can see other customers or sits in the top level) →
+tick the ones to bring in → **Bring into the app**. They arrive admin-managed (no login). Press **Reset password** on the
+Customers tab when you want to give them a login.
+
+#### Customers on the old method (their own ou=… phone book)
+Customers → pick them → Wave contacts → **Switch to the department method**. Their contacts are copied into the department;
+the old phone book is left on the PBX until their phones are re-pointed, then delete it on the PBX.
+
+#### Set up the customer's phones – ON HOLD for shared PBXs
+The settings are on **Phone settings** (Yealink / GRP26 / DP750 tabs, StartTLS on port 389). Don't roll them out to customer
+handsets on a shared PBX until restricted per-customer LDAP logins are sorted – today a phone must use the master LDAP login,
+and the filter isn't a security control.
+
+#### Desk-phone downloads (Grandstream XML phone book) – one-time setup
+Each customer's phones download their own phone book file every 2 hours with their own login – no master LDAP password on the phone.
+1. **GitHub:** create a fine-grained token, *Only select repositories → Phonebook-Data*, permission **Contents: Read-only**.
+2. **Cloudflare** (free account): Workers & Pages → Create → Worker → name it e.g. `phonebook` → Deploy → **Edit code** →
+   paste all of `phonebook-worker.js` → Deploy.
+3. Worker → Settings → Variables and Secrets: add **GITHUB_TOKEN** (type *Secret*, the token from step 1) and **REPO** (*Text*,
+   `SYComms/Phonebook-Data`) → Deploy.
+4. Here: Desk phones → pick a customer → paste the worker's address
+   (e.g. `https://phonebook.<your-account>.workers.dev`) → Save.
+
+**Per customer:** downloads switch on automatically when you add a customer (or press **Turn on desk-phone downloads** on the
+Desk phones tab). Type the Grandstream or Yealink settings shown into the phone. Old LDAP customers: Customers → pick them →
+**Convert to Wave + desk-phone downloads**. Their file updates automatically
+every time they publish changes; **Update their file now** after any change made directly on the PBX.
+
+#### When a customer forgets their password
+**Customers** → pick them → **Reset password** → send them the new one.
+
+#### Golden rules
+- Never give a customer the LDAP root password, and never switch on *Show LDAP password to customers* on a shared PBX.
+- Never switch on *Display LDAP Contacts on Wave* on a shared PBX.
+- Never send LDAP logins over an unencrypted connection; rotate any password exposed during testing.
+"""
+
+
+
+# ============================================================ Wave contacts tab (admin)
+POLICY_NAMES = {1: "All contacts", 3: "Department & Sub-Department Contacts"}
+
+
+def _wave_snapshot(pid, force=False):
+    key = f"wavesnap::{pid}"
+    if force or key not in st.session_state:
+        cl = get_client(pid)
+        st.session_state[key] = {"depts": cl.list_departments(), "users": cl.list_extension_users(),
+                                 "ext": cl.list_external(), "at": time.strftime("%H:%M:%S")}
+    return st.session_state[key]
+
+
+def _dept_tools(depts):
+    dm = {d["id"]: d for d in depts}
+    kids = {}
+    for d in depts:
+        kids.setdefault(d["father_id"], []).append(d["id"])
+
+    def subtree(i):
+        out = [i]
+        for k in kids.get(i, []):
+            out += subtree(k)
+        return out
+
+    def path(i):
+        names, j, guard = [], i, 0
+        while j in dm and j != 1 and guard < 10:
+            names.append(dm[j]["name"])
+            j, guard = dm[j]["father_id"], guard + 1
+        return " → ".join(reversed(names)) or dm.get(i, {}).get("name", "?")
+
+    def company(i):
+        """Top-level department under Enterprise that this one sits in."""
+        j, guard = i, 0
+        while j in dm and dm[j]["father_id"] not in (0, 1) and guard < 10:
+            j, guard = dm[j]["father_id"], guard + 1
+        return j
+
+    return dm, subtree, path, company
+
+
+def _ext_row(w, path):
+    return {"Where": f"Wave · {path(int(w.get('department_id') or 0))}",
+            "Name": (w.get("fullname") or " ".join(x for x in (w.get("first_name"), w.get("last_name")) if x)).strip(),
+            "Number": w.get("phone_number") or "", "Other number": w.get("family_number") or "",
+            "Email": w.get("email") or "", "Note": w.get("comment") or "",
+            "_id": int(w.get("user_id") or 0), "_dn": "", "_dept": int(w.get("department_id") or 0)}
+
+
+def wave_tab(ps, status, ts):
+    with st.container(key="card-wave"):
+        section_header("W", "Wave & contacts", "Find any contact on a PBX, check what an extension can see, and manage department contacts")
+        online_ps = [p for p in ps if status[p][0]]
+        if not online_ps:
+            st.caption("No phone systems online.")
+            return
+        a, b = columns([3, 1])
+        with a:
+            pid = st.selectbox("Phone system", online_ps, format_func=pbx_label, key="wv_pbx")
+        with b:
+            force = st.button("↻ Re-read from the PBX", key="wv_reload", **FULL_WIDTH)
+        client = get_client(pid)
+        try:
+            snap = _wave_snapshot(pid, force)
+        except Exception as e:
+            st.error(f"Couldn't read the PBX: {e}")
+            return
+        st.caption(f"Read from the PBX at {snap['at']}.")
+        depts, users, ext = snap["depts"], snap["users"], snap["ext"]
+        dm, subtree, path, company = _dept_tools(depts)
+        owner = {int(t.get("wave_dept_id")): s for s, t in ts.items() if tenant_pbx(s) == pid and t.get("wave_dept_id")}
+
+        t1, t2, t3 = st.tabs(["Find a contact", "What can an extension see?", "Edit a department's contacts"])
+
+        # ---- 1. search everywhere
+        with t1:
+            st.caption("Searches every department's Company Contacts (what Wave shows)"
+                       " – and, if ticked, every desk-phone phone book on this PBX. Use it to track down contacts in the wrong place.")
+            q1, q2 = columns([3, 1])
+            with q1:
+                q = st.text_input("Name, company, number or email", key="wv_q", placeholder="e.g. Signspeed or 01608").strip()
+            with q2:
+                inc_books = st.checkbox("Include desk-phone phone books", key="wv_books")
+            if q:
+                ql = q.lower()
+                qn = re.sub(r"\D", "", q)
+                def hit(vals):
+                    txt = " ".join(str(v or "") for v in vals).lower()
+                    return ql in txt or (len(qn) >= 4 and qn in re.sub(r"\D", "", txt))
+                rows = [_ext_row(w, path) for w in ext
+                        if hit([w.get("fullname"), w.get("first_name"), w.get("last_name"), w.get("phone_number"),
+                                w.get("family_number"), w.get("email"), w.get("comment")])]
+                if inc_books:
+                    for dn in [d for d in status[pid][1] if d not in PROTECTED_DNS]:
+                        try:
+                            for c in client.list_contacts(dn):
+                                if hit(c.values()):
+                                    rows.append({"Where": f"Phone book · {dn.split(',')[0][3:]}", "Name": c.get("calleridname", ""),
+                                                 "Number": c.get("accountnumber", ""), "Other number": c.get("mobilenumber", ""),
+                                                 "Email": c.get("email", ""), "Note": c.get("department", ""), "_id": 0, "_dn": dn, "_dept": 0})
+                        except Exception as e:
+                            st.caption(f"⚠ {dn}: {e}")
+                if not rows:
+                    st.info(f"Nothing matching “{q}” on this PBX.")
+                else:
+                    df = pd.DataFrame(rows)
+                    by = df.groupby("Where").size().to_dict()
+                    st.markdown(f"**{len(rows)} match(es)** – " + " · ".join(f"{k}: {v}" for k, v in by.items()))
+                    ev = st.dataframe(df.drop(columns=["_id", "_dn"]), hide_index=True, on_select="rerun",
+                                      selection_mode="multi-row", key=f"wv_hits::{q}::{inc_books}::{snap['at']}",
+                                      height=min(520, 38 + 35 * len(rows)), **_stretch())
+                    sel = [rows[i] for i in (ev.selection.rows if ev else [])]
+                    st.caption("Tick rows to remove them. Removing takes them off the PBX for good (Wave and desk phones).")
+                    if sel:
+                        sure = st.checkbox(f"Yes – permanently remove these {len(sel)} contact(s) from the PBX", key="wv_del_ok")
+                        if st.button(f"Remove {len(sel)} selected", type="primary", disabled=not sure, key="wv_del"):
+                            done, errs = 0, []
+                            ids = [r["_id"] for r in sel if r["_id"]]
+                            try:
+                                if ids:
+                                    client.delete_external(ids)
+                                    done += len(ids)
+                            except Exception as e:
+                                errs.append(str(e))
+                            for r in sel:
+                                if r["_dn"]:
+                                    try:
+                                        client.delete_contact(r["_dn"], r["Number"])
+                                        done += 1
+                                    except Exception as e:
+                                        errs.append(f"{r['Name']}: {e}")
+                            for dn in {r["_dn"] for r in sel if r["_dn"]}:
+                                try:
+                                    client.refresh_phonebook(dn)
+                                except Exception:
+                                    pass
+                            _apply_if(pid, client)
+                            files = refresh_phone_files_for_depts(pid, {r["_dept"] for r in sel if r.get("_dept")})
+                            dns = {r["_dn"].lower() for r in sel if r["_dn"]}
+                            for s_, t_ in tenants().items():
+                                if (tenant_pbx(s_) == pid and t_.get("xml_on") and not t_.get("wave_only")
+                                        and dn_for(t_.get("phonebook", s_)).lower() in dns):
+                                    try:
+                                        write_phone_file(s_)
+                                        files.append(t_.get("name", s_))
+                                    except Exception:
+                                        pass
+                            st.session_state["wv_msg"] = (f"Removed {done} contact(s)."
+                                                          + (f" Desk-phone file updated for {', '.join(sorted(set(files)))}." if files else ""), errs)
+                            st.session_state.pop(f"wavesnap::{pid}", None)
+                            st.session_state.pop("wv_del_ok", None)
+                            st.rerun()
+            if st.session_state.get("wv_msg"):
+                msg, errs = st.session_state.pop("wv_msg")
+                st.success(msg)
+                for e in errs[:10]:
+                    st.caption(f"⚠ {e}")
+
+        # ---- 2. extension visibility
+        with t2:
+            st.caption("Works out which Company Contacts an extension's Wave app is allowed to see, from its department's "
+                       "Contact Privileges.")
+            x = st.text_input("Extension", key="wv_x", placeholder="e.g. 5004").strip()
+            if x:
+                u = next((u for u in users if u["extension"] == x), None)
+                if not u:
+                    st.warning(f"Extension {x} isn't on this PBX.")
+                else:
+                    d = dm.get(u["department_id"])
+                    pol = d["policy_id"] if d else 0
                     try:
-                        pdt = " — " + date.fromisoformat(bf["port_date"]).strftime("%d/%m/%Y")
-                    except ValueError:
-                        pdt = " — " + bf["port_date"]
-                facts.append(f"**Number porting:** {bf['porting']}{pdt}")
-        if bf.get("build_checks"):
-            facts.append("**Done in the build:** " + ", ".join(bf["build_checks"]))
-        if bf.get("build_ready") == "Not yet":
-            facts.append(":orange[**The build was marked as not ready for install** — check the notes / with the office.]")
-        st.markdown("  \n".join(facts) or "—")
-        if (bf.get("work_done") or "").strip():
-            render_html(f'<div class="pe-note"><b>Notes from the build</b>{esc(bf["work_done"]).replace(chr(10), "<br>")}</div>')
-        if bf.get("extensions"):
-            with st.expander(f"Extension list ({len(bf['extensions'])})", icon=":material/dialpad:"):
-                st.dataframe(pd.DataFrame(bf["extensions"], columns=EXT_COLS), hide_index=True, width="stretch")
-        lines = []
-        for i in range(max(1, int(bf.get("bb_count") or 1))):
-            sx = bb_sx(i)
-            if bf.get("ssid" + sx) or bf.get("wifi_pw" + sx) or bf.get("router" + sx):
-                lines.append((i, sx))
-        if "Broadband & network" in cov and lines:
-            with st.expander("Router & Wi-Fi details", icon=":material/wifi:"):
-                for i, sx in lines:
-                    head = f"Line {i + 1}" + (f" — {bf.get('bb_site' + sx)}" if bf.get("bb_site" + sx) else "")
-                    if len(lines) > 1:
-                        st.markdown(f"**{esc(head)}**")
-                    st.markdown(f"Router: {bf.get('router' + sx) or '—'}  ·  Serial: {bf.get('router_serial' + sx) or '—'}  \n"
-                                f"Package: {bf.get('package' + sx) or '—'}")
+                        us = client.user_contact_settings(x)
+                    except Exception:
+                        us = {"policy_id": 0, "in_contacts": u.get("in_contacts", True)}
+                    u = {**u, "in_contacts": us["in_contacts"]}
+                    own = us["policy_id"]
+                    if own:
+                        st.caption(f"This extension has its own Contact View Privileges (**{POLICY_NAMES.get(own, f'policy {own}')}**) "
+                                   "instead of 'Same as Department' – that's what's used below.")
+                        pol = own
+                    if not u.get("in_contacts", True):
+                        st.error(f"⚠ Extension {x} isn't synced to contacts. Wave can ignore its department and show it every "
+                                 "customer's contacts, whatever the checks below say. Fix: edit the extension on the PBX, switch on "
+                                 "its sync-to-contacts option, give it a display name, save and Apply Changes – then clear Wave's "
+                                 "data on the phone and log in again.")
+                    if not d:
+                        st.warning("Its department couldn't be found.")
+                    else:
+                        if pol == 1 or (d["id"] == 1 and pol != 3):
+                            vis = [dd["id"] for dd in depts]
+                        elif pol == 3:
+                            vis = subtree(d["id"])
+                        else:
+                            vis = [d["id"]]
+                        home = company(d["id"])
+                        mine = set(subtree(home)) if home != 1 else set()
+                        others = [i for i in vis if i not in mine and i != 1]
+                        n_vis = sum(1 for w in ext if int(w.get("department_id") or 0) in vis)
+                        st.markdown(f"**{x} {u.get('name', '')}** is in **{path(d['id']) if d['id'] != 1 else 'the top level (Enterprise)'}** · "
+                                    f"Contact Privileges: **{POLICY_NAMES.get(pol, f'policy {pol}')}**{' (extension override)' if own else ''} · "
+                                    f"can see **{n_vis}** Company Contacts in {len(vis)} department(s).")
+                        if others:
+                            leak = {}
+                            for w in ext:
+                                i = int(w.get("department_id") or 0)
+                                if i in others:
+                                    leak[path(i)] = leak.get(path(i), 0) + 1
+                            st.error("⚠ This extension can see other customers' contacts: "
+                                     + ", ".join(f"{k} ({v})" for k, v in sorted(leak.items())) if leak else
+                                     "⚠ This extension can see other customers' departments (none have contacts right now).")
+                            st.caption("Fix: move the extension into its own customer's (sub-)department, or set its department's "
+                                       "Contact Privileges to 'Department & Sub-Department Contacts'.")
+                        else:
+                            st.success("On the PBX side this extension only sees its own company's contacts.")
+                        show_df(pd.DataFrame([{"Department": path(i), "Company Contacts": sum(1 for w in ext if int(w.get("department_id") or 0) == i),
+                                               "Customer in app": ts[owner[i]].get("name", owner[i]) if i in owner else "—"}
+                                              for i in vis if i != 1]), height=min(400, 38 + 35 * len(vis)))
+                with st.expander("Still seeing contacts that shouldn't be there? Check these too"):
+                    st.markdown(
+                        "- **Display LDAP Contacts on Wave** must be OFF: *System Settings → LDAP Server → LDAP Phonebook → "
+                        "LDAP Settings*. If it's on, Wave shows every desk-phone phone book on the PBX.\n"
+                        "- **Personal contacts in Wave**: contacts a user added or imported themselves live in their own Wave "
+                        "account, not in Company Contacts – remove them in the Wave app (or the user portal).\n"
+                        "- **Wave cache**: after changes, sign out of Wave and back in (or clear the app's data) so it re-downloads.\n"
+                        "- **Desk phone local phonebook**: contacts downloaded or typed into the handset stay there until "
+                        "deleted on the phone itself.\n"
+                        "- Use **Find a contact** (tick *Include desk-phone phone books*) to check the contacts aren't stored "
+                        "in this customer's department or phone book.")
+
+        # ---- 3. edit a department's contacts
+        with t3:
+            st.caption("For any department – including Wave-only customers with no login. Changes go straight to the PBX.")
+            choices = [d["id"] for d in sorted(depts, key=lambda d: path(d["id"]).lower()) if d["id"] != 1]
+            if not choices:
+                st.caption("No departments.")
+                return
+            fq = st.text_input("Find a department", key="wv_dq", placeholder="Type part of the name").strip().lower()
+            shown = [i for i in choices if fq in path(i).lower() or (i in owner and fq in ts[owner[i]].get("name", "").lower())] or choices
+            dep = st.selectbox("Department", shown, key="wv_dep",
+                               format_func=lambda i: path(i) + (f"  ·  {ts[owner[i]].get('name', owner[i])}" if i in owner else "")
+                               + f"  ·  {sum(1 for w in ext if int(w.get('department_id') or 0) == i)} contacts")
+            if dep in owner:
+                o = owner[dep]
+                if not ts[o].get("wave_only"):
+                    st.warning(f"This department belongs to **{ts[o].get('name', o)}**, who uses a separate phone book – edit their "
+                               "phone book instead (it overwrites this department every time they publish).")
+                if st.button(f"Open {ts[o].get('name', o)}'s contacts as the customer sees them", key="wv_open"):
+                    st.session_state["admin_as"] = o
+                    st.rerun()
+            rows = [w for w in ext if int(w.get("department_id") or 0) == dep]
+            base = pd.DataFrame([{"First name": w.get("first_name") or "", "Last name": w.get("last_name") or "",
+                                  "Number": w.get("phone_number") or "", "Other number": w.get("family_number") or "",
+                                  "Email": w.get("email") or "", "Note": w.get("comment") or "", "id": int(w.get("user_id") or 0)}
+                                 for w in rows],
+                                columns=["First name", "Last name", "Number", "Other number", "Email", "Note", "id"])
+            ed = st.data_editor(base, key=f"wv_ed::{dep}::{snap['at']}", num_rows="dynamic", hide_index=True,
+                                disabled=["id"], column_config={"id": None}, **_stretch())
+            if st.button("Save changes to the PBX", type="primary", key="wv_save"):
+                old = {int(r["id"]): r for _, r in base.iterrows()}
+                keep, add, upd, bad = set(), [], [], []
+                for _, r in ed.iterrows():
+                    num = pb.clean_number(str(r.get("Number") or ""))
+                    if not num:
+                        if any(str(r.get(c) or "").strip() for c in ("First name", "Last name", "Email")):
+                            bad.append(str(r.get("First name") or "?"))
+                        continue
+                    w = {"phone_number": num, "first_name": str(r.get("First name") or "").strip() or num,
+                         "last_name": str(r.get("Last name") or "").strip(), "email": str(r.get("Email") or "").strip(),
+                         "family_number": pb.clean_number(str(r.get("Other number") or "")), "fax": "",
+                         "comment": str(r.get("Note") or "").strip()}
+                    rid = int(r["id"]) if pd.notna(r.get("id")) and r.get("id") else 0
+                    if rid in old:
+                        keep.add(rid)
+                        o = old[rid]
+                        if (w["phone_number"], w["first_name"], w["last_name"], w["email"], w["family_number"], w["comment"]) != (
+                                pb.clean_number(str(o["Number"])), o["First name"] or pb.clean_number(str(o["Number"])), o["Last name"],
+                                o["Email"], pb.clean_number(str(o["Other number"])), o["Note"]):
+                            upd.append((rid, w))
+                    else:
+                        add.append(w)
+                gone = [i for i in old if i not in keep]
+                errs = []
+                try:
+                    if gone:
+                        client.delete_external(gone)
+                except Exception as e:
+                    errs.append(f"remove: {e}")
+                for rid, w in upd:
+                    try:
+                        client.update_external(rid, dep, w)
+                    except Exception as e:
+                        errs.append(f"{w['first_name']}: {e}")
+                for w in add:
+                    try:
+                        client.add_external(dep, w)
+                    except Exception as e:
+                        errs.append(f"{w['first_name']}: {e}")
+                _apply_if(pid, client)
+                st.session_state.pop(f"wavesnap::{pid}", None)
+                upd_files = refresh_phone_files_for_depts(pid, [dep])
+                st.session_state["wv_msg3"] = (f"Saved – {len(add)} added, {len(upd)} changed, {len(gone)} removed."
+                                               + (f" Desk-phone file updated for {', '.join(upd_files)}." if upd_files else "")
+                                               + (f" Skipped {len(bad)} row(s) with no number." if bad else ""), errs)
+                st.rerun()
+            if st.session_state.get("wv_msg3"):
+                msg, errs = st.session_state.pop("wv_msg3")
+                st.success(msg)
+                for e in errs[:10]:
+                    st.caption(f"⚠ {e}")
+
+
+def _stretch():
+    try:
+        if "width" in inspect.signature(st.dataframe).parameters:
+            return {"width": "stretch"}
+    except (TypeError, ValueError):
+        pass
+    return {"use_container_width": True}
+
+
+
+# ============================================================ health check (all PBXs)
+SEV = {"red": "🔴 Fix now", "amber": "🟠 Check", "info": "🔵 Info"}
+
+
+def health_check(pid, p, ts, deep=False, progress=None):
+    """Runs every contact-separation check we know about on one PBX. Returns a list of issue dicts."""
+    name = p.get("name", pid)
+    out = []
+
+    def add(sev, area, item, problem, fix, kind="", **extra):
+        out.append({"Severity": SEV[sev], "Phone system": name, "Area": area, "Item": item, "Problem": problem, "Fix": fix,
+                    "_s": sev, "_pid": pid, "_kind": kind, **{f"_{k}": v for k, v in extra.items()}})
+
+    client = get_client(pid)
+    try:
+        depts = client.list_departments()
+        users = client.list_extension_users()
+        ext = client.list_external()
+    except Exception as e:
+        add("red", "Connection", "—", f"Couldn't read this PBX: {e}", "Check it's online and the login in Phone systems is right.")
+        return out
+    dm, subtree, path, company = _dept_tools(depts)
+
+    wl = client.wave_ldap_enabled()
+    if wl:
+        add("red", "Wave", "Display LDAP Contacts on Wave", "ON – every Wave user can see every customer's contacts",
+            "System Settings → LDAP Server → LDAP Phonebook → LDAP Settings: untick, OK, Apply Changes. Then clear Wave data on phones.",
+            kind="wave_ldap", link="/ucm/system-settings/ldapServer/ldapPhonebook")
+    elif wl is None:
+        add("amber", "Wave", "Display LDAP Contacts on Wave", "Couldn't read this setting",
+            "Check it by hand: System Settings → LDAP Server → LDAP Phonebook → LDAP Settings – must be unticked.")
+
+    for d in depts:
+        if d["id"] == 1:
+            continue
+        if d["policy_id"] != 3:
+            add("red", "Department", path(d["id"]), f"Contact Privileges is '{POLICY_NAMES.get(d['policy_id'], d['policy_id'])}' – can see other customers",
+                "Department Management → edit → Contact Privileges: Department & Sub-Department Contacts.",
+                kind="manual", link="/ucm/contacts/departmentManager")
+        if d["name"] != d["name"].strip():
+            add("amber", "Department", repr(d["name"]), "Name starts or ends with a space – desk-phone department filters won't match",
+                "Department Management → edit → remove the space.", kind="manual", link="/ucm/contacts/departmentManager")
+    seen = {}
+    for d in depts:
+        if d["id"] != 1:
+            seen.setdefault(d["name"].strip().lower(), []).append(d)
+    for k, ds in seen.items():
+        if len(ds) > 1:
+            add("amber", "Department", ds[0]["name"].strip(), f"{len(ds)} departments share this name – ambiguous for filters and imports",
+                "Rename so each department name is unique.", kind="manual", link="/ucm/contacts/departmentManager")
+
+    allowed = {str(x) for x in (p.get("root_ok") or [])}
+    for u in users:
+        if u["department_id"] == 1 and u["extension"] not in allowed and not p.get("skip_root_check"):
+            add("red", "Extension", f"{u['extension']} {u['name']}".strip(), "In the top level (Enterprise) – sees every customer",
+                "Move it into its customer's department, or mark it as ours.", kind="root_ext",
+                ext=u["extension"], user_id=u["user_id"])
+        if not u.get("in_contacts", True):
+            add("red", "Extension", f"{u['extension']} {u['name']}".strip(), "Sync Contact is off – Wave can ignore its department",
+                "Extensions → edit → tick Sync Contact, add a display name, save, Apply Changes; clear Wave data on the phone.",
+                kind="manual", link=f"/ucm/extension-trunk/extension/edit/sip/{u['extension']}")
+        if not u["name"].strip():
+            add("amber", "Extension", u["extension"], "No display name", "Extensions → edit → First Name.",
+                kind="manual", link=f"/ucm/extension-trunk/extension/edit/sip/{u['extension']}")
+    if deep:
+        cust = [u for u in users if u["department_id"] != 1]
+        for i, u in enumerate(cust):
+            if progress:
+                progress(i / max(1, len(cust)), f"{name}: checking extension {u['extension']}")
+            try:
+                us = client.user_contact_settings(u["extension"])
+            except Exception:
+                continue
+            if us["policy_id"] == 1:
+                add("red", "Extension", f"{u['extension']} {u['name']}".strip(), "Own Contact View Privileges set to All Contacts – sees every customer",
+                    "Extensions → edit → Contact Privileges: tick Same as Department, or choose Department & Sub-Department Contacts.",
+                    kind="manual", link=f"/ucm/extension-trunk/extension/edit/sip/{u['extension']}")
+
+    # the same number held by two different customers
+    by_num = {}
+    for w in ext:
+        n = pb.clean_number(w.get("phone_number"))
+        if len(n) >= 6:
+            by_num.setdefault(n, set()).add(company(int(w.get("department_id") or 0)))
+    shared = {n: c for n, c in by_num.items() if len(c) > 1}
+    if shared:
+        sample = ", ".join(f"{n} ({' / '.join(sorted(path(i) for i in c))})" for n, c in list(shared.items())[:5])
+        add("info", "Contacts", f"{len(shared)} number(s)", f"Held by more than one customer, e.g. {sample}",
+            "Usually fine (shared suppliers). Check any that look like one customer's data in another's list – Wave & contacts → Find a contact.")
+
+    # app records vs PBX
+    dmap_ids = {d["id"] for d in depts}
+    books = set(status_books(pid))
+    for s_, t_ in ts.items():
+        if tenant_pbx(s_) != pid:
+            continue
+        if t_.get("wave_dept_id") and int(t_["wave_dept_id"]) not in dmap_ids:
+            add("amber", "App", t_.get("name", s_), "Linked department no longer exists on the PBX",
+                "Customers → pick them → Wave contacts → link to the right department.")
+        if not t_.get("wave_only") and books and dn_for(t_.get("phonebook", s_)).lower() not in {b.lower() for b in books}:
+            add("amber", "App", t_.get("name", s_), "Their desk-phone phone book is missing on the PBX",
+                "Customers → pick them → check, or recreate by publishing their contacts.")
+    linked = {int(t_["wave_dept_id"]) for s_, t_ in ts.items() if tenant_pbx(s_) == pid and t_.get("wave_dept_id")}
+    leaves = [d for d in depts if d["id"] != 1 and not any(x["father_id"] == d["id"] for x in depts)]
+    unl = [d for d in leaves if d["id"] not in linked and not any(a in linked for a in subtree(company(d["id"])))]
+    if unl:
+        add("info", "App", f"{len(unl)} department(s)", "Not in the app yet: " + ", ".join(path(d["id"]) for d in unl[:8]) + (" …" if len(unl) > 8 else ""),
+            "Departments tab → Bring into the app (optional – lets you manage and audit them).")
+    if progress:
+        progress(1.0, f"{name}: done")
+    return out
+
+
+def status_books(pid):
+    try:
+        return list(pbx_status(pid)[1])
+    except Exception:
+        return []
+
+
+
+def _recheck(pid, ps, ts):
+    """Re-run the check for one PBX and swap its rows in the stored result."""
+    res = st.session_state.get("hc_result")
+    if not res:
+        return
+    name = ps[pid].get("name", pid)
+    deep = st.session_state.get("hc_deep", True)
+    res["issues"] = [x for x in res["issues"] if x.get("_pid") != pid] + health_check(pid, ps[pid], ts, deep=deep)
+    res["at"] = time.strftime("%d %b %Y %H:%M")
+
+
+def health_fixes(ps, ts, iss):
+    fixable = [x for x in iss if x.get("_kind") in ("wave_ldap", "root_ext")]
+    manual = [x for x in iss if x.get("_kind") == "manual"]
+    if not fixable and not manual:
+        return
+    render_html('<div class="pe-section" style="margin-top:14px"><div class="badge">🔧</div><div><div class="t">Fix now</div>'
+                '<div class="s">Each fix changes the phone system, so you confirm it first. The PBX is re-checked straight after.</div></div></div>')
+    if st.session_state.get("hc_msg"):
+        msg, ok = st.session_state.pop("hc_msg")
+        (st.success if ok else st.error)(msg)
+
+    # ---- Display LDAP Contacts on Wave
+    for x in [i for i in fixable if i["_kind"] == "wave_ldap"]:
+        pid = x["_pid"]
+        with st.container(border=True):
+            st.markdown(f"**{x['Phone system']}** – Display LDAP Contacts on Wave is **on**")
+            c1, c2 = columns([2, 1])
+            with c1:
+                sure = st.checkbox("Turn it off and apply changes on this PBX", key=f"hcw_ok::{pid}")
+            with c2:
+                if st.button("Turn off", type="primary", disabled=not sure, key=f"hcw::{pid}", **FULL_WIDTH):
+                    cl = get_client(pid)
+                    done = False
+                    try:
+                        done = cl.turn_off_wave_ldap()
+                        if done:
+                            cl.apply_changes()
+                    except Exception as e:
+                        st.session_state["hc_msg"] = (f"{x['Phone system']}: couldn't change it – {e}", False)
+                    if done:
+                        st.session_state["hc_msg"] = (f"{x['Phone system']}: Display LDAP Contacts on Wave is now off and changes "
+                                                      "applied. Ask users to clear Wave's data and log in again.", True)
+                    elif "hc_msg" not in st.session_state:
+                        st.session_state["hc_msg"] = (f"{x['Phone system']}: this PBX didn't accept the change from the app – turn it off "
+                                                      "by hand (System Settings → LDAP Server → LDAP Phonebook → LDAP Settings).", False)
+                    _recheck(pid, ps, ts)
+                    st.rerun()
+            link = _pbx_link(pid, x.get("_link"))
+            if link:
+                st.link_button("Or open it on the PBX ↗", link)
+
+    # ---- extensions in the top level
+    roots = [i for i in fixable if i["_kind"] == "root_ext"]
+    for pid in sorted({i["_pid"] for i in roots}):
+        mine = [i for i in roots if i["_pid"] == pid]
+        try:
+            depts = [d for d in get_client(pid).list_departments() if d["id"] != 1]
+        except Exception as e:
+            st.error(f"{ps[pid].get('name', pid)}: couldn't read departments – {e}")
+            continue
+        dm, subtree, path, company = _dept_tools(depts + [{"id": 1, "name": "Enterprise", "father_id": 0, "policy_id": 1, "users": 0}])
+        opts = ["", "__ours__"] + [d["id"] for d in sorted(depts, key=lambda d: path(d["id"]).lower())]
+        with st.container(border=True):
+            st.markdown(f"**{ps[pid].get('name', pid)}** – {len(mine)} extension(s) in the top level")
+            st.caption("Pick where each one belongs. *Ours* = our own engineer or service extension that's allowed to see everyone "
+                       "(stops flagging it). Leave blank to skip.")
+            plan = {}
+            for x in mine:
+                a, b = columns([1.3, 2])
+                with a:
+                    st.markdown(f"`{x['Item']}`")
+                with b:
+                    guess = next((d["id"] for d in depts if re.sub(r"[^a-z]", "", d["name"].lower())[:5]
+                                  and re.sub(r"[^a-z]", "", d["name"].lower())[:5] in re.sub(r"[^a-z]", "", x["Item"].lower())), "")
+                    v = st.selectbox("Move to", opts, index=opts.index(guess) if guess in opts else 0, key=f"hcr::{pid}::{x['_ext']}",
+                                     label_visibility="collapsed",
+                                     format_func=lambda k: "— leave for now —" if k == "" else ("Ours – allowed to see everyone"
+                                                                                                if k == "__ours__" else path(k)))
+                    if v:
+                        plan[x["_ext"]] = (v, x["_user_id"])
+            moves = {e: v for e, v in plan.items() if v[0] != "__ours__"}
+            ours = [e for e, v in plan.items() if v[0] == "__ours__"]
+            st.caption(f"{len(moves)} to move · {len(ours)} to mark as ours")
+            sure = st.checkbox("Make these changes and apply them on the PBX", key=f"hcr_ok::{pid}", disabled=not plan)
+            if st.button("Apply", type="primary", disabled=not (plan and sure), key=f"hcr_go::{pid}"):
+                errs = []
+                cl = get_client(pid)
+                by_dept = {}
+                for e, (dep, uid) in moves.items():
+                    by_dept.setdefault(dep, []).append(uid)
+                for dep, uids in by_dept.items():
+                    try:
+                        cl.move_users_to_department(uids, dep)
+                    except Exception as ex:
+                        errs.append(f"move to {path(dep)}: {ex}")
+                if moves:
+                    try:
+                        cl.apply_changes()
+                    except Exception as ex:
+                        errs.append(f"apply: {ex}")
+                if ours:
+                    if ps[pid].get("_src") == "store" and get_store():
+                        save(lambda d, pid=pid, ours=ours: d["pbx"][pid].update(
+                            root_ok=sorted(set(d["pbx"][pid].get("root_ok") or []) | set(ours))), f"Mark top-level extensions as ours on {pid}")
+                    else:
+                        errs.append("couldn't mark as ours – this phone system is set in Secrets, not the data store")
+                st.session_state["hc_msg"] = (f"{ps[pid].get('name', pid)}: moved {len(moves)}, marked {len(ours)} as ours."
+                                              + (" Problems: " + "; ".join(errs) if errs else ""), not errs)
+                st.session_state.pop(f"wavesnap::{pid}", None)
+                st.session_state.pop(f"deptcache::{pid}", None)
+                _bump_status()
+                _recheck(pid, {**ps, **pbxs()}, ts)
+                st.rerun()
+
+    # ---- the rest: link straight to the right PBX page
+    if manual:
+        with st.expander(f"Fix on the PBX ({len(manual)}) – these settings can't be changed safely from the app"):
+            for x in manual:
+                a, b = columns([3, 1])
+                with a:
+                    st.markdown(f"**{x['Phone system']}** · {x['Item']} – {x['Problem']}  \n<span style='color:var(--muted)'>{x['Fix']}</span>",
+                                unsafe_allow_html=True)
+                with b:
+                    link = _pbx_link(x["_pid"], x.get("_link"))
+                    if link:
+                        st.link_button("Open on PBX ↗", link, **FULL_WIDTH)
+            st.caption("When you've made the changes on the PBX (and pressed Apply Changes there), run the health check again.")
+
+
+def _pbx_link(pid, path_):
+    if not path_:
+        return None
+    base = _url(pbxs().get(pid, {})).rstrip("/")
+    return base + path_ if base else None
+
+
+def health_tab(ps, status, ts):
+    with st.container(key="card-health"):
+        section_header("H", "Health check", "Runs every contact-separation check on all phone systems and lists anything to fix")
+        st.caption("Read-only – nothing on any PBX is changed. Checks: Display LDAP Contacts on Wave · department privileges · "
+                   "extensions in the top level · Sync Contact · missing names · duplicate/space-padded department names · "
+                   "numbers held by two customers · app records vs the PBX. The deep check also reads every extension's own "
+                   "Contact Privileges (slower: one request per extension).")
+        a, b, c = columns([2, 1.2, 1.2])
+        with a:
+            pick = st.multiselect("Phone systems", list(ps), default=list(ps), format_func=pbx_label, key="hc_pbx")
+        with b:
+            deep = st.toggle("Deep check (extension privileges)", value=True, key="hc_deep")
+        with c:
+            go = st.button("Run health check", type="primary", disabled=not pick, key="hc_go", **FULL_WIDTH)
+        if go:
+            issues, bar = [], st.progress(0.0, "Starting…")
+            for i, pid in enumerate(pick):
+                def prog(f, msg, i=i):
+                    bar.progress(min(1.0, (i + f) / len(pick)), msg)
+                if not status[pid][0]:
+                    issues.append({"Severity": SEV["red"], "Phone system": ps[pid].get("name", pid), "Area": "Connection", "Item": "—",
+                                   "Problem": "Offline or login failing", "Fix": "Phone systems → Test & save.", "_s": "red"})
+                    continue
+                issues += health_check(pid, ps[pid], ts, deep=deep, progress=prog)
+            bar.empty()
+            st.session_state["hc_result"] = {"at": time.strftime("%d %b %Y %H:%M"), "issues": issues, "pbx": pick}
+        res = st.session_state.get("hc_result")
+        if not res:
+            return
+        iss = res["issues"]
+        red = sum(1 for x in iss if x["_s"] == "red")
+        amb = sum(1 for x in iss if x["_s"] == "amber")
+        k1, k2, k3, k4 = st.columns(4)
+        for col, lab, val in ((k1, "Systems checked", len(res["pbx"])), (k2, "Fix now", red), (k3, "Check", amb),
+                              (k4, "Info", sum(1 for x in iss if x["_s"] == "info"))):
+            col.markdown(f'<div class="pe-kpi"><div class="l">{lab}</div><div class="v">{val}</div></div>', unsafe_allow_html=True)
+        st.caption(f"Run at {res['at']}.")
+        if not red and not amb:
+            st.success("All clear – no separation problems found on the systems checked.")
+        summary = []
+        for pid in res["pbx"]:
+            nm = ps.get(pid, {}).get("name", pid)
+            mine = [x for x in iss if x["Phone system"] == nm]
+            summary.append({"Phone system": nm, "🔴 Fix now": sum(1 for x in mine if x["_s"] == "red"),
+                            "🟠 Check": sum(1 for x in mine if x["_s"] == "amber"), "🔵 Info": sum(1 for x in mine if x["_s"] == "info"),
+                            "Result": "✅ Clear" if not any(x["_s"] in ("red", "amber") for x in mine) else "⚠ Issues"})
+        show_df(pd.DataFrame(summary))
+        if iss:
+            order = {"red": 0, "amber": 1, "info": 2}
+            full = pd.DataFrame(sorted(iss, key=lambda x: (order[x["_s"]], x["Phone system"], x["Area"])))
+            df = full[[c for c in full.columns if not str(c).startswith("_")]]
+            show_df(df, height=min(700, 38 + 35 * len(df)))
+            st.download_button("Download as CSV (for the audit record)", df.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"health-check-{time.strftime('%Y-%m-%d')}.csv", mime="text/csv")
+            health_fixes(ps, ts, iss)
+
+
+def admin_view():
+    hero_slot = st.empty()
+    ts, ps = tenants(), pbxs()
+    stor = get_store()
+    data, store_err = store_data()
+    owner = bool(st.session_state.get("owner"))
+    who = st.session_state.get("who", "admin")
+    who_am = who
+    status = {pid: pbx_status(pid) for pid in ps}
+    any_online = any(v[0] for v in status.values())
+
+    with st.sidebar:
+        sidebar_brand()
+        rows = "".join(f'<div class="pe-status" title="{esc(status[pid][2])}">{esc(ps[pid].get("name", pid))}<b><span class="d{"" if status[pid][0] else " off"}"></span>'
+                       f'{"Online" if status[pid][0] else ("Paused" if "Paused" in status[pid][2] else "Offline")}</b></div>' for pid in ps) or '<div class="pe-status">Phone systems<b>none yet</b></div>'
+        store_row = (f'<div class="pe-status">Data store<b><span class="d{" off" if store_err else ""}"></span>{"Error" if store_err else "Connected"}</b></div>'
+                     if stor else '<div class="pe-status">Data store<b><span class="d off"></span>Not set up</b></div>')
+        render_html(rows + store_row + f'<div class="pe-status">Signed in as<b>{esc(who)}</b></div>')
+        st.write("")
+        n_contacts = sum(status.get(tenant_pbx(s), (0, {}, ""))[1].get(dn_for(t.get("phonebook", s)), 0) for s, t in ts.items())
+        tiles = "".join(f'<div class="pe-kpi"><div class="l">{label}</div><div class="v">{val}</div></div>' for label, val in (
+            ("Customers", len(ts)), ("Phone systems", len(ps)), ("Contacts", n_contacts)))
+        render_html(f'<div style="display:grid;gap:10px">{tiles}</div>')
+        st.write("")
+        if st.button("↻ Refresh", **FULL_WIDTH):
+            _bump_status()
+            _load_store.clear()
+            st.rerun()
+        if st.button("Log out", **FULL_WIDTH):
+            st.session_state.clear()
+            st.rerun()
+
+    if store_err:
+        st.error(f"Data store problem: {store_err}")
+    elif not stor:
+        st.warning("No data store yet, so new phone systems and customers have to be pasted into Secrets. "
+                   "See **How to → One-time setup** to switch it on.")
+
+    for pid in ps:
+        if ps[pid].get("show_ldap_password") and sum(1 for s_ in ts if tenant_pbx(s_) == pid) > 1:
+            st.error(f"**{ps[pid].get('name', pid)}:** *Show LDAP password to customers* is on, but this PBX has more than one customer. "
+                     "Turn it off (Phone systems → Settings) – the master LDAP login must never go to customers on a shared PBX.")
+        if status[pid][0] and not ps[pid].get("skip_root_check"):
+            allowed = {str(x) for x in (ps[pid].get("root_ok") or [])}
+            rx = [u for u in root_extensions(pid) if u["extension"] not in allowed]
+            if rx:
+                st.warning(f"**{ps[pid].get('name', pid)}:** {len(rx)} extension(s) sit in the top-level department, so on Wave they can "
+                           f"see **every customer** on this PBX: "
+                           + ", ".join(f"{u['extension']} {u['name']}".strip() for u in sorted(rx, key=lambda x: x["extension"])[:15])
+                           + (" …" if len(rx) > 15 else "")
+                           + ". Move each into its customer's department (Customers → Wave contacts → Extensions…, or on the PBX: "
+                             "Contacts → Contact Management → Change Department), then press ↻ Refresh. "
+                             "If they're your own staff or services and are meant to see everyone, mark them as yours.")
+                if stor and ps[pid]["_src"] == "store":
+                    with st.expander(f"Mark some of these as ours on {ps[pid].get('name', pid)}"):
+                        keep = st.multiselect("Allowed to see every customer", [u["extension"] for u in rx],
+                                              format_func=lambda e, rx=rx: next((f"{u['extension']} {u['name']}".strip() for u in rx if u["extension"] == e), e),
+                                              key=f"rootok::{pid}")
+                        if st.button("These are ours – stop flagging them", key=f"rootokb::{pid}", disabled=not keep):
+                            save(lambda d, pid=pid, keep=keep: d["pbx"][pid].update(
+                                root_ok=sorted(set(d["pbx"][pid].get("root_ok") or []) | set(keep))), f"Allow top-level extensions on {pid}")
+                            st.rerun()
+
+    names = ["Customers", "Health check", "Add customer", "Departments", "Wave & contacts", "Desk phones", "Phone systems"] + (["Staff"] if owner else []) + ["How to"]
+    tabs = dict(zip(names, st.tabs(names)))
+
+    # ---------------------------------------------------- customers
+    with tabs["Customers"]:
+        with st.container(key="card-tenants"):
+            section_header("01", "Customers", "Everyone who can log in and manage a phone book")
+            if not ts:
+                empty_state(ICON_USERS, "No customers yet", [
+                    "Add your phone systems on the Phone systems tab",
+                    "Open Add customer, pick their phone system and enter the company name",
+                    "Send the customer the login details it gives you",
+                ])
+            else:
+                rows = []
+                for slug, t in ts.items():
+                    pid = tenant_pbx(slug)
+                    dn = dn_for(t.get("phonebook", slug))
+                    online, counts, _ = status.get(pid, (False, {}, ""))
+                    wo = bool(t.get("wave_only"))
+                    rows.append({"Customer": t.get("name", slug), "Login": slug, "Brand": brand_of(slug)["name"],
+                                 "Phone system": ps.get(pid, {}).get("name", pid or "—"),
+                                 "Wave contacts": t.get("wave_dept_name") or "—",
+                                 "Desk phones": "✅ Download" if t.get("xml_on") else ("⚠ Old LDAP – convert" if not wo else "Off"),
+                                 "Login status": "No login yet" if t.get("admin_managed") else ("Disabled" if t.get("disabled") else "Active")})
+                f1, f2, f3 = columns([3, 1.4, 1.4])
+                with f1:
+                    cq = st.text_input("Find a customer", key="cust_q", placeholder="Type part of a name, login or department").strip().lower()
+                with f2:
+                    fp = st.selectbox("Phone system", ["all"] + list(ps), key="cust_fp",
+                                      format_func=lambda k: "All systems" if k == "all" else ps[k].get("name", k))
+                with f3:
+                    fm = st.selectbox("Show", ["all", "dl", "book", "nologin"], key="cust_fm",
+                                      format_func=lambda k: {"all": "Everyone", "dl": "Desk-phone downloads on", "book": "Old LDAP – to convert",
+                                                             "nologin": "No login yet"}[k])
+                def _keep(r):
+                    t_ = ts[r["Login"]]
+                    if cq and cq not in " ".join(str(v) for v in r.values()).lower():
+                        return False
+                    if fp != "all" and tenant_pbx(r["Login"]) != fp:
+                        return False
+                    if fm == "dl" and not t_.get("xml_on"):
+                        return False
+                    if fm == "book" and t_.get("wave_only"):
+                        return False
+                    if fm == "nologin" and not (t_.get("admin_managed") or not t_.get("password_hash")):
+                        return False
+                    return True
+                frows = sorted([r for r in rows if _keep(r)], key=lambda r: str(r["Customer"]).lower())
+                st.caption(f"{len(frows)} of {len(rows)} customers · click a row to manage it")
+                pick = None
+                if frows:
+                    ev = st.dataframe(pd.DataFrame(frows), hide_index=True, on_select="rerun", selection_mode="single-row",
+                                      key=f"cust_tbl::{cq}::{fp}::{fm}", height=min(460, 38 + 35 * len(frows)), **_stretch())
+                    if ev and ev.selection.rows:
+                        st.session_state["cust_sel"] = frows[ev.selection.rows[0]]["Login"]
+                    logins = [r["Login"] for r in frows]
+                    pick = st.session_state.get("cust_sel") if st.session_state.get("cust_sel") in logins else (
+                        logins[0] if len(logins) == 1 else None)
+                else:
+                    st.info("No customers match – clear the search or filters.")
+                if pick:
+                    a, b = columns([2, 1])
+                    with a:
+                        render_html(f'<div class="pe-section"><div class="badge">→</div><div><div class="t">{esc(ts[pick].get("name", pick))}</div>'
+                                    f'<div class="s">{esc(pick)} · {esc(pbx_label(tenant_pbx(pick)))}</div></div></div>')
+                    with b:
+                        if st.button("Open their phone book", type="primary", **FULL_WIDTH):
+                            st.session_state["admin_as"] = pick
+                            st.rerun()
+                    t = ts[pick]
+                    if t["_src"] == "store":
+                        c1, c2, c3 = st.columns(3)
+                        with c1:
+                            if st.button("Reset password", **FULL_WIDTH):
+                                pw = generate_password()
+                                def _rp(d, pick=pick, pw=pw):
+                                    rec = d["tenants"][pick]
+                                    rec["password_hash"] = hash_password(pw)
+                                    if rec.pop("admin_managed", None):
+                                        rec["disabled"] = False
+                                save(_rp, f"Reset password for {pick}")
+                                bb = brand_of(pick)
+                                st.session_state["once_login"] = {"title": f"New password for {t.get('name', pick)}", "login": pick, "pw": pw,
+                                                                  "brand_name": bb["name"], "link": login_link(bb["key"])}
+                                st.rerun()
+                        with c2:
+                            dis = bool(t.get("disabled"))
+                            if st.button("Enable login" if dis else "Disable login", **FULL_WIDTH):
+                                save(lambda d: d["tenants"][pick].update(disabled=not dis), f"{'Enable' if dis else 'Disable'} {pick}")
+                                st.rerun()
+                        with c3:
+                            sure = st.checkbox("Confirm remove", key=f"rm::{pick}")
+                            if st.button("Remove login", disabled=not sure, **FULL_WIDTH):
+                                save(lambda d: d["tenants"].pop(pick, None), f"Remove customer {pick}")
+                                st.rerun()
+                        st.caption("Removing a login never deletes their phone book on the PBX.")
+                        bs = brands()
+                        cb1, cb2 = columns([2, 1])
+                        with cb1:
+                            cur = brand_of(pick)["key"]
+                            nb = st.selectbox("Brand this customer sees", list(bs), index=list(bs).index(cur),
+                                              format_func=lambda k: bs[k]["name"], key=f"brand::{pick}")
+                        with cb2:
+                            if st.button("Change brand", disabled=nb == cur, **FULL_WIDTH):
+                                save(lambda d: d["tenants"][pick].update(brand=nb), f"Brand {pick} as {nb}")
+                                st.rerun()
+                        st.caption(f"Their login link: {login_link(brand_of(pick)['key'])}")
+                        if not t.get("wave_only"):
+                            with st.container(border=True):
+                                st.markdown("**⚠ Still on an old LDAP phone book** – convert to Wave contacts + desk-phone download "
+                                            "(safer: no master LDAP password on their phones).")
+                                st.caption("Copies their phone book into their Wave contacts, turns on desk-phone downloads and gives you "
+                                           "the new phone settings. Their old phone book stays on the PBX until you remove it, so phones "
+                                           "keep working until you change them.")
+                                if st.button("Convert to Wave + desk-phone downloads", type="primary", key=f"conv::{pick}"):
+                                    try:
+                                        with st.spinner("Converting…"):
+                                            msg = convert_to_downloads(pick)
+                                        st.session_state["conv_msg"] = (f"{t.get('name', pick)}: {msg}. Next: Desk phones tab for the new phone settings.", True)
+                                    except Exception as e:
+                                        st.session_state["conv_msg"] = (f"Couldn't convert: {e}", False)
+                                    st.rerun()
+                        if st.session_state.get("conv_msg"):
+                            m_, ok_ = st.session_state.pop("conv_msg")
+                            (st.success if ok_ else st.error)(m_)
+                        wave_panel(pick, t)
+                    else:
+                        st.caption("This customer is set in Secrets, so it's read-only here – use *Phone systems → Move everything from Secrets* to manage it in the app.")
+                _once("once_login", _login_card)
+            for pid in ps:
+                mine = {dn_for(t.get("phonebook", s)).lower() for s, t in ts.items() if tenant_pbx(s) == pid}
+                orphans = [d for d in status[pid][1] if d not in PROTECTED_DNS and d.lower() not in mine]
+                if orphans:
+                    st.caption(f"{ps[pid].get('name', pid)}: phone books with no customer login yet – "
+                               + ", ".join(f"{d.split(',')[0][3:]} ({status[pid][1][d]})" for d in orphans)
+                               + ". Use Add customer with that name to give them a login.")
+
+        with st.container(key="card-brands"):
+            section_header("B", "Brands", "The name and support contacts each customer sees")
+            bs = brands()
+            bdf = pd.DataFrame([{"Key": k, "Name": v.get("name", ""), "Support email": v.get("email", ""),
+                                 "Support phone": v.get("phone", "")} for k, v in bs.items()])
+            if stor:
+                edited_b = st.data_editor(bdf, hide_index=True, disabled=["Key"], key="brand_editor", **FULL_WIDTH)
+                st.caption("Edit names / contacts here. New brands: ask for the key to be added (it's part of the login link).")
+                if st.button("Save brands"):
+                    newb = {r["Key"]: {"name": r["Name"], "email": r["Support email"], "phone": r["Support phone"]}
+                            for _, r in edited_b.iterrows() if r["Key"]}
+                    save(lambda d: d.__setitem__("brands", newb), "Update brands")
+                    st.rerun()
+            else:
+                show_df(bdf)
+
+    # ---------------------------------------------------- add customer
+    with tabs["Add customer"]:
+        with st.container(key="card-new"):
+            section_header("02", "Add a customer", "Creates their department on the PBX and gives them a login")
+            if not ps:
+                st.info("Add a phone system first on the Phone systems tab.")
+            else:
+                bs = brands()
+                b1, b2 = st.columns(2)
+                with b1:
+                    pid = st.selectbox("Phone system", list(ps), format_func=pbx_label, key="new_pbx")
+                with b2:
+                    new_brand = st.selectbox("Brand", list(bs), format_func=lambda k: bs[k]["name"], key="new_brand",
+                                             help="What the customer sees: name, support email and phone")
+                name = st.text_input("Company name", placeholder="e.g. Rehal Autohaus Ltd", key=f"new_name::{st.session_state.get('new_gen', 0)}")
+                method = "dept" if stor else "book"
+                if not stor:
+                    st.warning("Needs the data store.")
+                if method == "dept":
+                    two = st.toggle("Company department with a sub-department (engineering standard)", value=True, key="new_two",
+                                    help="e.g. Rehal_Autohaus → Rehal. Extensions and contacts go in the sub-department.")
+                    base_nm = wv.dept_name_for(name) if name else ""
+                    d1, d2 = st.columns(2)
+                    with d1:
+                        par_nm = st.text_input("Company department", value=base_nm, key=f"new_par::{base_nm}",
+                                               disabled=not two) if two else ""
+                    with d2:
+                        sub_nm = st.text_input("Sub-department (used in the phones' filter)" if two else "Department",
+                                               value=(base_nm.split("_")[0] if two else base_nm), key=f"new_sub::{base_nm}::{two}").strip()
+                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 1015-1018",
+                                             help="Moved into their (sub-)department")
+                    pdepts = dept_list(pid) if status[pid][0] else []
+                    clash = next((d for d in pdepts if sub_nm and d["name"].lower() == sub_nm.lower()), None)
+                    clash_owner = next((s_ for s_, t_ in ts.items() if clash and tenant_pbx(s_) == pid
+                                        and str(t_.get("wave_dept_id")) == str(clash["id"])), None)
+                    if clash_owner:
+                        st.error(f"Department {clash['name']} already belongs to {ts[clash_owner].get('name', clash_owner)} – pick another name.")
+                    elif clash:
+                        st.info(f"Department {clash['name']} already exists on this PBX – it'll be linked, nothing is deleted.")
+                    if sub_nm and not re.fullmatch(r"[A-Za-z0-9_&\- ]{2,40}", sub_nm):
+                        st.warning("Keep department names to letters, numbers, spaces, _ - & (2–40 characters).")
+                else:
+                    mk_wave = st.toggle("Also set up Wave contacts (department)", value=False, disabled=not stor)
+                    ext_text = st.text_input("Their extensions (optional)", placeholder="e.g. 2000-2005, 2010", disabled=not mk_wave) if stor else ""
+                c1, c2 = st.columns(2)
+                with c1:
+                    login = st.text_input("Login", value=slugify(name) if name else "",
+                                          help="Lowercase letters and numbers only." + (" Also the phone book: ou=<this>,dc=pbx,dc=com. "
+                                               "Use an existing phone book's name (e.g. caleral) to link it." if method == "book" else "")).strip().lower()
+                with c2:
+                    st.text_input("Phone book", value=(f"Department {sub_nm}" if method == "dept" else (dn_for(login) if login else "")), disabled=True)
+                valid = bool(re.fullmatch(r"[a-z0-9]{2,24}", login or "")) and login not in ("admin", "pbx") and login not in staff()
+                if login and not valid:
+                    st.warning("Use 2–24 lowercase letters/numbers (not 'admin', 'pbx' or a staff username).")
+                match = next((d for d in status[pid][1] if method == "book" and login and d.lower() == dn_for(login).lower()), None)
+                book = match.split(",")[0][3:] if match else login
+                if match:
+                    st.info(f"That phone book already exists on this PBX as {match} ({status[pid][1][match]} contacts) – it'll be linked, nothing is deleted.")
+                if login in ts:
+                    st.warning("That login already exists – choose another name, or use Customers → Reset password.")
+                blocked = method == "dept" and (not sub_nm or bool(clash_owner) or (two and not par_nm)
+                                                or not re.fullmatch(r"[A-Za-z0-9_&\- ]{2,40}", sub_nm or ""))
+                if st.button("Create customer", type="primary",
+                             disabled=not (name and valid) or not status[pid][0] or login in ts or blocked):
+                    try:
+                        pw = generate_password()
+                        cl = get_client(pid)
+                        info = {"login": login, "pw": pw, "brand_name": bs[new_brand]["name"], "link": login_link(new_brand)}
+                        rec = {"name": name.strip(), "pbx": pid, "brand": new_brand, "password_hash": hash_password(pw),
+                               "created": time.strftime("%Y-%m-%d"), "created_by": who}
+                        if method == "dept":
+                            depts_now = cl.list_departments()
+                            by_nm = {d["name"].lower(): d for d in depts_now}
+                            made = []
+                            father = 1
+                            if two:
+                                par = by_nm.get(par_nm.lower())
+                                father = par["id"] if par else cl.add_department(par_nm, 3, 1)
+                                made += [] if par else [par_nm]
+                            leaf = by_nm.get(sub_nm.lower())
+                            leaf_id = leaf["id"] if leaf else cl.add_department(sub_nm, 3, father)
+                            made += [] if leaf else [sub_nm]
+                            wanted = wv.parse_extensions(ext_text or "")
+                            moved = [u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted]
+                            if moved:
+                                cl.move_users_to_department(moved, leaf_id)
+                            _apply_if(pid, cl)
+                            rec.update(wave_only=True, wave_dept_id=leaf_id, wave_dept_name=sub_nm if not leaf else leaf["name"],
+                                       **({"wave_parent_name": par_nm} if two else {}))
+                            info["title"] = (f"{name} is ready – department {(par_nm + ' → ') if two else ''}{rec['wave_dept_name']}"
+                                             + (f" (created: {', '.join(made)})" if made else " (existing)")
+                                             + (f", {len(moved)} extension(s) moved." if moved else "."))
+                        else:
+                            created = cl.ensure_phonebook(book)
+                            rec["phonebook"] = book
+                            info["title"] = ("Phone book created on the PBX" if created else "Existing phone book linked") + f" – {name} is ready."
+                            if stor and mk_wave:
+                                want_name = wv.dept_name_for(name)
+                                existing = next((d for d in cl.list_departments() if d["id"] != 1
+                                                 and re.sub(r"[^a-z0-9]", "", d["name"].lower()) == re.sub(r"[^a-z0-9]", "", want_name.lower())), None)
+                                dept_id = existing["id"] if existing else cl.add_department(want_name)
+                                rec.update(wave_dept_id=dept_id, wave_dept_name=existing["name"] if existing else want_name)
+                                pv = wv.merge_preview(cl.list_contacts(dn_for(book)), cl.list_external(dept_id))
+                                for c in pv["to_book"]:
+                                    try:
+                                        cl.add_contact(dn_for(book), c)
+                                    except Exception:
+                                        pass
+                                wv.sync(cl, dept_id, cl.list_contacts(dn_for(book)))
+                                wanted = wv.parse_extensions(ext_text or "")
+                                if wanted:
+                                    cl.move_users_to_department([u["user_id"] for u in cl.list_extension_users() if u["extension"] in wanted], dept_id)
+                                _apply_if(pid, cl)
+                                info["title"] += f" Wave department: {rec['wave_dept_name']}" + (" (existing)" if existing else " (new)") + "."
+                        if stor:
+                            save(lambda d: d["tenants"].update({login: rec}), f"Add customer {login}")
+                            if method == "dept" and phone_files_url():
+                                try:
+                                    set_phone_login(login, True)
+                                    write_phone_file(login)
+                                    info["title"] += " Desk-phone downloads are on (settings on the Desk phones tab)."
+                                except Exception as e:
+                                    info["title"] += f" (Desk-phone downloads couldn't be turned on yet: {e})"
+                        else:
+                            info["snippet"] = (f'[tenants.{login}]\nname = {toml_str(rec["name"])}\npbx = "{pid}"\nbrand = "{new_brand}"\n'
+                                               f'phonebook = "{book}"\npassword_hash = "{rec["password_hash"]}"')
+                        st.session_state["once_new"] = info
+                        st.session_state["new_gen"] = st.session_state.get("new_gen", 0) + 1
+                        st.session_state["dept_gen"] = st.session_state.get("dept_gen", 0) + 1
+                        _bump_status()
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Couldn't create the customer: {e}")
+                _once("once_new", _login_card)
+
+    # ---------------------------------------------------- departments
+    with tabs["Departments"]:
+        with st.container(key="card-depts"):
+            section_header("D", "Departments", "Every customer department on a PBX – check Wave visibility and bring them into the app")
+            online_ps = [p for p in ps if status[p][0]]
+            if not online_ps:
+                st.caption("No phone systems online.")
+            else:
+                dpid = st.selectbox("Phone system", online_ps, format_func=pbx_label, key="dept_pbx")
+                dclient = get_client(dpid)
+                ck = f"deptcache::{dpid}"
+                if st.button("↻ Re-read from the PBX", key="dept_reload") or ck not in st.session_state:
+                    try:
+                        st.session_state[ck] = {"depts": dclient.list_departments(), "users": dclient.list_extension_users(),
+                                                "ext": dclient.list_external()}
+                    except Exception as e:
+                        st.error(f"Couldn't read departments: {e}")
+                        st.session_state.pop(ck, None)
+                dc = st.session_state.get(ck)
+                if dc:
+                    norm = lambda x: re.sub(r"[^a-z0-9]", "", str(x).lower())
+                    mine = {s_: t_ for s_, t_ in ts.items() if tenant_pbx(s_) == dpid}
+                    by_dept = {int(t_["wave_dept_id"]): s_ for s_, t_ in mine.items() if t_.get("wave_dept_id")}
+                    by_book = {norm(t_.get("phonebook", s_)): s_ for s_, t_ in mine.items()}
+                    books = {norm(d_.split(",")[0][3:]): d_.split(",")[0][3:] for d_ in status[dpid][1] if d_ not in PROTECTED_DNS}
+                    rows, unlinked = [], []
+                    dm = {d_["id"]: d_ for d_ in dc["depts"]}
+                    kids = {}
+                    for d_ in dc["depts"]:
+                        kids.setdefault(d_["father_id"], []).append(d_["id"])
+                    def _sub(i):
+                        out = [i]
+                        for k_ in kids.get(i, []):
+                            out += _sub(k_)
+                        return out
+                    def _owner(i):
+                        """App customer linked to this department, one below it, or one above it."""
+                        for j in _sub(i):
+                            if j in by_dept:
+                                return by_dept[j]
+                        f_ = dm.get(i, {}).get("father_id")
+                        while f_ and f_ != 1:
+                            if f_ in by_dept:
+                                return by_dept[f_]
+                            f_ = dm.get(f_, {}).get("father_id")
+                        return None
+                    def _path(d_):
+                        return (dm[d_["father_id"]]["name"] + " → " if d_["father_id"] not in (0, 1) and d_["father_id"] in dm else "") + d_["name"]
+                    for d in sorted(dc["depts"], key=lambda x: (x["id"] != 1, _path(x).lower())):
+                        n_ext = sum(1 for u in dc["users"] if u["department_id"] == d["id"])
+                        off = [u["extension"] for u in dc["users"] if u["department_id"] == d["id"] and not u.get("in_contacts", True)]
+                        n_w = sum(1 for w in dc["ext"] if int(w.get("department_id") or 0) == d["id"])
+                        who = (_owner(d["id"]) or by_book.get(norm(d["name"]))) if d["id"] != 1 else None
+                        if d["id"] == 1:
+                            vis = "All contacts" if d["policy_id"] == 1 else "Department & Sub-Department (= everyone below)"
+                            note = f"⚠ {n_ext} extension(s) here can see every customer" if n_ext else "✅ empty"
+                        else:
+                            vis = "✅ Own department only" if d["policy_id"] == 3 else ("⚠ All contacts" if d["policy_id"] == 1 else f"policy {d['policy_id']}")
+                            note = "⚠ can see other customers" if d["policy_id"] != 3 else ("empty" if not (n_ext or n_w) else "")
+                            if not who and not kids.get(d["id"]):
+                                unlinked.append(d)   # leaf departments only – a company dept comes in via its sub-department
+                        if off:
+                            note = ((note + " · ") if note else "") + f"⚠ not synced to contacts: {', '.join(sorted(off))}"
+                        rows.append({"Department": _path(d) if d["id"] != 1 else d["name"], "Extensions": n_ext, "Wave contacts": n_w, "Visibility": vis,
+                                     "In the app": (ts[who].get("name", who) + (" (department)" if ts[who].get("wave_only") else " (old phone book)")) if who else "—",
+                                     "Old phone book": books.get(norm(d["name"]), "—"), "Check": note})
+                    show_df(pd.DataFrame(rows), height=min(620, 38 + 35 * len(rows)))
+                    st.caption(f"{len(dc['depts']) - 1} customer departments · {len(unlinked)} not in the app yet.")
+                    off_all = sorted(u["extension"] for u in dc["users"] if not u.get("in_contacts", True))
+                    if off_all:
+                        st.warning(f"**{len(off_all)} extension(s) aren't synced to contacts:** {', '.join(off_all)}. Wave can ignore "
+                                   "their department and show them every customer's contacts. Fix: edit the extension on the PBX, "
+                                   "switch on its sync-to-contacts option, give it a display name, save and Apply Changes – then clear "
+                                   "Wave's data on the phone and log in again.")
+                    if unlinked and stor:
+                        st.markdown("**Bring departments into the app** – as department-method customers (a company department comes in "
+                                    "through its sub-department). Nothing on the PBX changes. "
+                                    "They're admin-managed (no login) until you press *Reset password* for them on the Customers tab.")
+                        allsel = st.checkbox(f"All {len(unlinked)} not in the app yet", key="dept_all")
+                        pick_ids = [d["id"] for d in unlinked] if allsel else st.multiselect(
+                            "Departments", [d["id"] for d in unlinked],
+                            format_func=lambda i: _path(next(d for d in unlinked if d["id"] == i)), key="dept_pick")
+                        if st.button(f"Bring {len(pick_ids)} into the app", type="primary", disabled=not pick_ids):
+                            taken = set(ts) | set(staff()) | {"admin", "pbx"}
+                            new = {}
+                            for i in pick_ids:
+                                d = next(x for x in unlinked if x["id"] == i)
+                                par_ = dm.get(d["father_id"]) if d["father_id"] not in (0, 1) else None
+                                cname = (par_ or d)["name"]
+                                base = slugify(cname) or f"dept{i}"
+                                slug_ = base
+                                n_ = 2
+                                while slug_ in taken or slug_ in new:
+                                    slug_, n_ = f"{base}{n_}", n_ + 1
+                                new[slug_] = {"name": cname.replace("_", " ").strip(), "pbx": dpid, "brand": "sycomms",
+                                              "wave_only": True, "wave_dept_id": d["id"], "wave_dept_name": d["name"],
+                                              **({"wave_parent_name": par_["name"]} if par_ else {}),
+                                              "admin_managed": True, "disabled": True,
+                                              "created": time.strftime("%Y-%m-%d"), "created_by": who_am}
+                            save(lambda dd: dd["tenants"].update(new), f"Bring {len(new)} departments into the app from {dpid}")
+                            st.session_state["dept_msg"] = f"Added {len(new)} customer(s): " + ", ".join(v["name"] for v in new.values())
+                            st.rerun()
+                    if st.session_state.get("dept_msg"):
+                        st.success(st.session_state.pop("dept_msg"))
+
+    with tabs["Wave & contacts"]:
+        wave_tab(ps, status, ts)
+
+    with tabs["Health check"]:
+        health_tab(ps, status, ts)
+
+    # ---------------------------------------------------- phone settings
+    with tabs["Desk phones"]:
+        with st.container(key="card-phones"):
+            section_header("03", "Desk phones", "Each customer's phones download their own phone book (their Wave contacts)")
+            if not ts:
+                st.caption("No customers yet.")
+            else:
+                pick_p = st.selectbox("Customer", sorted(ts, key=lambda k: ts[k].get("name", k).lower()),
+                                      format_func=lambda k: f"{ts[k].get('name', k)} ({k})", key="phones_pick")
+                st.caption(f"Phone system: {pbx_label(tenant_pbx(pick_p))}")
+                if not ts[pick_p].get("wave_only"):
+                    st.warning("This customer still uses an old LDAP phone book. Convert them on the Customers tab "
+                               "(pick them → **Convert to Wave + desk-phone downloads**).")
+                phone_download_panel(pick_p, key=f"dp::{pick_p}")
+                if not ts[pick_p].get("wave_only"):
+                    with st.expander("Old LDAP phone settings (until their phones are moved over)"):
+                        phone_setup_panel(pick_p, admin=True, key=f"ps::{pick_p}")
+
+    with tabs["Phone systems"]:
+        with st.container(key="card-pbx"):
+            section_header("04", "Phone systems", "The PBXs this app manages phone books on")
+            if not ps:
+                empty_state(ICON_BOOK, "No phone systems yet", ["Fill in Add a phone system below", "Press Test & save", "Then add customers"])
+            for pid, p in ps.items():
+                online, counts, err = status[pid]
+                n_cust = sum(1 for s in ts if tenant_pbx(s) == pid)
+                with st.expander(f"{'🟢' if online else '🔴'}  {p.get('name', pid)} — {urlparse(_url(p)).hostname}"
+                                 f" · {n_cust} customer{'s' if n_cust != 1 else ''}{' · demo' if p.get('mock') else ''}", expanded=not online):
+                    client = get_client(pid)
+                    ep = getattr(client, "endpoint", None)
+                    st.caption((f"Endpoint: {ep.mode.upper()} {ep.url}" if ep else "Not connected yet.")
+                               + f" · Auto-apply {'on' if auto_apply(pid) else 'off'}"
+                               + f" · Saved in {'the app' if p['_src'] == 'store' else 'Secrets'} · App version {VERSION}")
+                    if err:
+                        st.error(err)
                     c1, c2 = st.columns(2)
                     with c1:
-                        st.caption("Wi-Fi name (SSID)")
-                        st.code(bf.get("ssid" + sx) or "—", language=None)
+                        if st.button("Test connection", type="primary", key=f"test::{pid}", disabled=client is None, **FULL_WIDTH):
+                            try:
+                                if hasattr(client, "auth"):
+                                    client.cookie = None
+                                try:
+                                    client.login(force=True)
+                                except TypeError:
+                                    _make_client.clear()
+                                    client = get_client(pid)
+                                    client.login(force=True)
+                                st.success(f"Logged in and found {len(client.phonebook_dns())} phone book(s).")
+                                _bump_status()
+                            except Exception as e:
+                                st.error(str(e))
+                            for line in getattr(client, "last_probe", []):
+                                st.caption(line)
                     with c2:
-                        st.caption("Wi-Fi password")
-                        st.code(bf.get("wifi_pw" + sx) or "—", language=None)
-                    if bf.get("guest_wifi" + sx) == "Yes":
+                        if st.button("Apply changes on this PBX", key=f"apply::{pid}", disabled=not online, **FULL_WIDTH):
+                            try:
+                                client.apply_changes()
+                                st.success("Apply Changes sent.")
+                            except Exception as e:
+                                st.error(str(e))
+                    if counts:
+                        who_has = {dn_for(t.get("phonebook", s)).lower(): t.get("name", s) for s, t in ts.items() if tenant_pbx(s) == pid}
+                        show_df(pd.DataFrame([{"Phone book": d, "Contacts": n,
+                                               "Customer": "Extensions (built-in, never edited)" if d in PROTECTED_DNS else who_has.get(d.lower(), "— no login yet")}
+                                              for d, n in counts.items()]))
+                    if p["_src"] == "store":
+                        st.markdown("**Settings**")
+                        with st.form(f"edit::{pid}"):
+                            e1, e2 = st.columns(2)
+                            with e1:
+                                new_web = st.text_input("New web login password", type="password", help="Leave blank to keep the current one")
+                                new_aa = st.toggle("Apply changes automatically after customers publish", value=bool(p.get("auto_apply", True)))
+                                tls_opts = ["StartTLS", "LDAP", "LDAPS"]
+                                new_tls = st.selectbox("Phones' LDAP encryption (department method)", tls_opts,
+                                                       index=tls_opts.index(p.get("ldap_tls") or "StartTLS") if (p.get("ldap_tls") or "StartTLS") in tls_opts else 0,
+                                                       help="StartTLS on port 389 is the tested standard. Customers on separate phone books (old method) keep plain LDAP, as their phones are set up today.")
+                            with e2:
+                                new_bind = st.text_input("New LDAP root password", type="password", help="Leave blank to keep the current one")
+                                new_skip = st.toggle("Don't check for extensions in the top-level department",
+                                                     value=bool(p.get("skip_root_check", False)),
+                                                     help="Turn on for a PBX with a single customer (e.g. your own in-house system)")
+                                new_show = st.toggle("Show LDAP password to customers", value=bool(p.get("show_ldap_password", False)),
+                                                     help="Only for a PBX with a single customer (e.g. in-house) – never on a shared PBX. Never shown to department-method customers.")
+                            if new_show:
+                                st.warning("Customers on this PBX will see the master LDAP password. Only leave this on if it has one customer.")
+                            ok_list = p.get("root_ok") or []
+                            clear_ok = st.checkbox(f"Clear the 'ours' list ({', '.join(map(str, ok_list))})", value=False) if ok_list else False
+                            if st.form_submit_button("Save settings"):
+                                def _edit(d, pid=pid):
+                                    rec = d["pbx"][pid]
+                                    rec.update(auto_apply=new_aa, show_ldap_password=new_show, skip_root_check=new_skip, ldap_tls=new_tls)
+                                    if clear_ok:
+                                        rec["root_ok"] = []
+                                    if new_web:
+                                        rec["password"] = new_web
+                                    if new_bind:
+                                        rec["bind_password"] = new_bind
+                                save(_edit, f"Update phone system {pid}")
+                                _make_client.clear()
+                                st.rerun()
+                        if n_cust == 0:
+                            sure = st.checkbox("Confirm remove this phone system", key=f"rmpbx::{pid}")
+                            if st.button("Remove phone system", disabled=not sure, key=f"rmpbxb::{pid}"):
+                                save(lambda d, pid=pid: d["pbx"].pop(pid, None), f"Remove phone system {pid}")
+                                st.rerun()
+                        else:
+                            st.caption("Move or remove its customers before this phone system can be removed.")
+                    else:
+                        st.caption("Set in Secrets – read-only here. Use *Move everything from Secrets* below to manage it in the app.")
+
+        with st.container(key="card-addpbx"):
+            section_header("05", "Add a phone system", "Tests the login first, then saves it" if stor else "Generates the block to paste into Secrets")
+            if st.session_state.get("pbx_saved"):
+                msg, had_bind = st.session_state.pop("pbx_saved")
+                st.success(msg)
+                if not had_bind:
+                    st.info("No LDAP root password saved – add it later under this phone system's Settings so it can show on Phone settings.")
+            with st.form("addpbx"):
+                c1, c2 = st.columns(2)
+                with c1:
+                    p_name = st.text_input("Name", placeholder="e.g. Hosted PBX 51")
+                    p_ip = st.text_input("WAN IP or hostname", placeholder="e.g. 185.195.118.51")
+                    p_user = st.text_input("PBX web login username", value="SYCOMMS")
+                    p_pw = st.text_input("PBX web login password", type="password") if stor else ""
+                with c2:
+                    p_id = st.text_input("Short ID (optional)", placeholder="made from the name if blank")
+                    p_ldap = st.text_input("Address phones use for LDAP (optional)", placeholder="blank = the WAN IP")
+                    p_bind = st.text_input("LDAP root password", type="password",
+                                           help="From the PBX: System Settings → LDAP Server → Root Password") if stor else ""
+                    p_aa = st.toggle("Apply changes automatically after customers publish", value=True)
+                go = st.form_submit_button("Test & save" if stor else "Generate Secrets block")
+            if go:
+                scheme = "http" if (p_ip or "").strip().lower().startswith("http://") else "https"
+                host = re.sub(r"^https?://", "", (p_ip or "").strip()).split("/")[0]
+                pid = (p_id or slugify(p_name or "")).strip().lower()
+                if not (p_name and host and p_user and re.fullmatch(r"[a-z0-9]{2,24}", pid)):
+                    st.error("Please fill in the name, WAN IP and username (ID: letters/numbers only).")
+                elif pid in ps:
+                    st.error(f"There's already a phone system with the ID '{pid}' – choose another.")
+                elif stor and not p_pw:
+                    st.error("Please enter the PBX web login password.")
+                else:
+                    rec = {"name": p_name.strip(), "url": f"{scheme}://{host}", "endpoint": f"{scheme}://{host}/ucm/cgi", "mode": "cgi",
+                           "username": p_user.strip(), "ldap_server": (p_ldap or host.split(":")[0]).strip(), "ldap_port": 389,
+                           "auto_apply": p_aa, "verify_tls": False, "show_ldap_password": False,
+                           "added": time.strftime("%Y-%m-%d"), "added_by": who}
+                    if stor:
+                        # no fixed endpoint: tries /ucm/cgi (GCC) then /cgi (stand-alone UCM, e.g. port 8089)
+                        test = UCMClient(base_url=rec["url"], username=rec["username"], password=p_pw,
+                                         endpoint=None, mode="cgi", verify_tls=False)
+                        try:
+                            test.login(force=True)
+                            rec["endpoint"] = test.endpoint.url
+                            books = test.phonebook_counts()
+                            rec.update(password=p_pw, bind_password=p_bind)
+                            save(lambda d: d["pbx"].update({pid: rec}), f"Add phone system {pid} ({host})")
+                            _bump_status()
+                            st.session_state["pbx_saved"] = (f"Connected to {p_name} and saved. Found {len(books)} phone book(s): "
+                                                             + ", ".join(d.split(',')[0][3:] for d in books), bool(p_bind))
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Not saved – couldn't log in: {e}")
+                            st.caption("Check the username and password by signing in to the PBX web page. "
+                                       "Don't keep retrying: repeated failures can lock the PBX login.")
+                    else:
+                        st.code("\n".join([
+                            f"[pbx.{pid}]", f"name = {toml_str(rec['name'])}", f'url = "{rec["url"]}"', f'endpoint = "{rec["endpoint"]}"',
+                            'mode = "cgi"', f"username = {toml_str(rec['username'])}", 'password = "PBX-WEB-LOGIN-PASSWORD"',
+                            f'ldap_server = "{rec["ldap_server"]}"', "ldap_port = 389", 'bind_password = "LDAP-ROOT-PASSWORD"',
+                            f"auto_apply = {'true' if p_aa else 'false'}", "verify_tls = false",
+                        ]), language="toml")
+                        st.caption("Paste at the end of Secrets, swap in the two passwords and save.")
+
+        sec_p = {k: v for k, v in ps.items() if v["_src"] == "secrets"}
+        sec_t = {k: v for k, v in ts.items() if v["_src"] == "secrets"}
+        if stor and owner and not store_err and (sec_p or sec_t):
+            with st.container(key="card-import"):
+                section_header("06", "Move everything from Secrets", "Copies phone systems and customers into the data store")
+                st.caption(f"Found in Secrets: {len(sec_p)} phone system(s), {len(sec_t)} customer(s). After copying, you can delete "
+                           "their [pbx.…] and [tenants.…] blocks from Secrets – the app will keep working.")
+                if st.button("Copy into the data store", type="primary"):
+                    def _imp(d):
+                        for k, v in sec_p.items():
+                            if k not in d["pbx"]:
+                                d["pbx"][k] = {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
+                        for k, v in sec_t.items():
+                            if k not in d["tenants"]:
+                                d["tenants"][k] = {kk: vv for kk, vv in v.items() if not kk.startswith("_")}
+                    save(_imp, f"Import {len(sec_p)} phone systems and {len(sec_t)} customers from Secrets")
+                    st.success("Copied. You can now remove those blocks from Secrets.")
+                    st.rerun()
+
+    # ---------------------------------------------------- staff (owner only)
+    if "Staff" in tabs:
+        with tabs["Staff"]:
+            with st.container(key="card-staff"):
+                section_header("07", "Staff logins", "Admin logins for your team – every change records who made it")
+                if not stor:
+                    st.info("Staff logins need the data store – see How to → One-time setup.")
+                else:
+                    sm = staff()
+                    if sm:
+                        show_df(pd.DataFrame([{"Name": v.get("name", k), "Username": k,
+                                               "Status": "Disabled" if v.get("disabled") else "Active",
+                                               "Added": v.get("added", "")} for k, v in sm.items()]))
+                        a, b, c = st.columns([2, 1, 1])
+                        with a:
+                            sp = st.selectbox("Staff member", list(sm), key="staff_pick")
+                        with b:
+                            if st.button("Reset password", key="staff_reset", **FULL_WIDTH):
+                                pw = generate_password()
+                                save(lambda d: d["staff"][sp].update(password_hash=hash_password(pw)), f"Reset staff password {sp}")
+                                st.session_state["once_staff"] = {"title": f"New password for {sp}", "login": sp, "pw": pw, "customer": False}
+                                st.rerun()
+                        with c:
+                            dis = bool(sm[sp].get("disabled"))
+                            if st.button("Enable" if dis else "Disable", key="staff_dis", **FULL_WIDTH):
+                                save(lambda d: d["staff"][sp].update(disabled=not dis), f"{'Enable' if dis else 'Disable'} staff {sp}")
+                                st.rerun()
+                    with st.form("addstaff"):
                         c1, c2 = st.columns(2)
                         with c1:
-                            st.caption("Guest SSID")
-                            st.code(bf.get("guest_ssid" + sx) or "—", language=None)
+                            s_name = st.text_input("Name", placeholder="e.g. Kelly")
                         with c2:
-                            st.caption("Guest password")
-                            st.code(bf.get("guest_pw" + sx) or "—", language=None)
+                            s_user = st.text_input("Username", placeholder="e.g. kelly")
+                        add = st.form_submit_button("Add staff login")
+                    if add:
+                        u = (s_user or "").strip().lower()
+                        if not (s_name and re.fullmatch(r"[a-z0-9._-]{2,24}", u)) or u == "admin" or u in ts or u in sm:
+                            st.error("Enter a name and a new username (letters/numbers, not 'admin' or a customer login).")
+                        else:
+                            pw = generate_password()
+                            save(lambda d: d["staff"].update({u: {"name": s_name.strip(), "password_hash": hash_password(pw),
+                                                                   "added": time.strftime("%Y-%m-%d")}}), f"Add staff {u}")
+                            st.session_state["once_staff"] = {"title": f"Login for {s_name}", "login": u, "pw": pw, "customer": False}
+                            st.rerun()
+                    _once("once_staff", _login_card)
+                    st.caption("Staff can do everything except manage staff logins. The owner login (admin) stays in Secrets.")
 
-
-def build_note_text(d):
-    lines = [f"System build {d.get('job_no')} — completed by {d.get('engineer')} on {d.get('visit_date_display')}" + _brand_tag(d),
-             "Stage 1 (remote build). Ready for install: " + (d.get("build_ready") or "not stated")]
-    cov = d.get("covered") or []
-    if "Phone system" in cov:
-        lines += ["", f"Phones: {d.get('platform') or '-'} | {d.get('handsets_required') or 0} x {d.get('handset_models') or '-'} "
-                      f"handsets ({d.get('handsets_provisioned') or 0} provisioned) | users {d.get('users_configured') or 0}/"
-                      f"{d.get('users_number') or 0} | DDI {d.get('ddi_range') or '-'}"]
-        if d.get("software_name"):
-            lines.append(f"Software: {d['software_name']}")
-        if d.get("features"):
-            lines.append("Features: " + ", ".join(d["features"]))
-        if d.get("porting"):
-            lines.append(f"Number porting: {d['porting']}" + (f" ({d['port_date']})" if d.get("port_date") else ""))
-        exts = d.get("extensions") or []
-        if exts:
-            lines += ["", f"Extensions ({len(exts)}):"]
-            lines += [" | ".join(x for x in [e.get("Extension"), e.get("Name"), e.get("DDI"), e.get("Handset")] if x)
-                      for e in exts]
-    if "Broadband & network" in cov:
-        for b in d.get("bb_lines") or []:
-            lines += [f"Broadband line {b.get('line_no')}{' (' + b['bb_site'] + ')' if b.get('bb_site') else ''}: "
-                      f"{b.get('package') or b.get('bb_type') or '-'} | router {b.get('router') or '-'} SN {b.get('router_serial') or '-'} | "
-                      f"SSID {b.get('ssid') or '-'} (password in the build file for the installer, not stored here)"]
-    if d.get("build_checks"):
-        lines += ["", "Done in the build: " + ", ".join(d["build_checks"])]
-    lines += ["", "Notes for the installer:", d.get("work_done") or "-"]
-    return "\n".join(lines)
-
-
-def do_build():
-    d = _pdf_fields()
-    job = ss.job
-    rmod, rid = job_record(job)
-    steps = []
-    ref = d.get("job_no") or f"BLD-{uuid.uuid4().hex[:6].upper()}"
-    safe_cust = _safe(d.get("customer_name") or "customer")[:40]
-    with st.status("Completing build…", expanded=True) as status:
-        st.write("Building the build sheet…")
-        pdf = build_pdf(d, B(), "build")
-        payload = build_payload()
-        blob = json.dumps(payload, indent=1, default=str).encode()
-        json_name = f"SYC-BUILD-{_safe(ref)}.json"
-        pdf_name = f"{ref}_{safe_cust}_build-sheet.pdf"
-        today = datetime.now(UK).date().isoformat()
-
-        if DEMO or job.get("module") == "Demo":
-            steps.append(("Saved to Zoho", None, "Demo mode — saved in the app only"))
-        elif not rid:
-            steps.append(("Saved to Zoho", False, "Not linked to a Zoho customer"))
-        else:
-            z = zoho_client()
-            st.write("Saving the build to Zoho…")
-            try:
-                z.attach_file(rid, json_name, blob, "application/json", module=rmod)
-                z.attach_file(rid, pdf_name, pdf, module=rmod)
-                z.add_note(rid, f"System build {ref} – {d.get('engineer')}", build_note_text(d), module=rmod)
-                steps.append(("Saved to Zoho", True, f"Build file, build sheet PDF and note added to {d.get('customer_name')}"))
-            except ZohoError as e:
-                steps.append(("Saved to Zoho", False, str(e)))
-            if rmod == "Accounts":
-                label = f"{BUILD_FIELD.replace('_', ' ')} stamped"
-                try:
-                    z.update_record("Accounts", rid, {BUILD_FIELD: today})
-                    try:  # Zoho can quietly ignore a field that doesn't exist — check it really landed
-                        got = str(z._req("GET", f"Accounts/{rid}", params={"fields": BUILD_FIELD})
-                                  .get("data", [{}])[0].get(BUILD_FIELD) or "")
-                    except ZohoError as e2:
-                        got = ""
-                        if BUILD_FIELD not in str(e2) and "INVALID" not in str(e2):
-                            got = today  # couldn't check; assume the update worked
-                    if not got.startswith(today):
-                        raise ZohoError(f"INVALID_DATA: {BUILD_FIELD} not found on Accounts")
-                    steps.append((label, True, f"Set to {date.today():%d/%m/%Y} on the account"))
-                except ZohoError as e:
-                    msg = str(e)
-                    if "INVALID_DATA" in msg or BUILD_FIELD in msg or "not found" in msg.lower():
-                        steps.append((label, None, f"Skipped — add a Date field called '{BUILD_FIELD.replace('_', ' ')}' "
-                                                   f"(API name {BUILD_FIELD}) to Accounts in Zoho and it'll be stamped "
-                                                   "automatically from the next build."))
-                    else:
-                        steps.append((label, False, msg))
+    # ---------------------------------------------------- how to
+    with tabs["How to"]:
+        with st.container(key="card-howto"):
+            section_header("08", "How to", "Step-by-step guides for the team")
+            st.markdown(HOW_TO)
+        with st.container(key="card-setup-store"):
+            section_header("09", "One-time setup: data store", "So nobody has to edit Streamlit Secrets again")
+            if stor and not store_err:
+                st.success(f"Connected: {stor.label}")
             else:
-                steps.append(("Build Completed stamped", None, "Skipped — this customer is still a Lead in Zoho"))
+                st.markdown("""
+1. In GitHub create a new **private** repository, e.g. `phonebook-data` (tick *Add a README* so it isn't empty).
+2. GitHub → your picture → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+   - *Repository access*: **Only select repositories** → `phonebook-data`.
+   - *Permissions → Repository permissions*: **Contents → Read and write**. Nothing else.
+   - Set an expiry you're happy with (put a reminder in your diary to renew it).
+3. Press the button below to make an encryption key.
+4. Add this to Streamlit Secrets once, then save and reboot the app:
+""")
+                if st.button("Make an encryption key"):
+                    st.session_state["newkey"] = new_key()
+                k = st.session_state.get("newkey", "PRESS-THE-BUTTON-ABOVE")
+                st.code(f'[store]\ngithub_token = "github_pat_..."\nrepo = "sammyatt2010-hub/phonebook-data"\nkey = "{k}"', language="toml")
+                st.caption("Keep a copy of the key somewhere safe (e.g. your password manager). If it's lost, saved PBX passwords "
+                           "can't be read and would need entering again.")
+                if store_err:
+                    st.error(store_err)
 
-        # local copy (always — demo mode reads it back for the install)
-        try:
-            key = rid or job.get("account_id") or job["id"]
-            (BUILDS / f"{_safe(key)}.json").write_bytes(blob)
-            (HISTORY / f"{_safe(ref)}.json").write_text(json.dumps({
-                "ref": ref, "job_id": job["id"], "kind": "build", "customer": d.get("customer_name"),
-                "account_id": rid, "record_module": rmod, "engineer": ENG["name"], "visit_type": "System build",
-                "visit_date": F.get("visit_date"), "synced_at": datetime.now(UK).isoformat(), "steps": steps}, default=str))
-            (HISTORY / f"{_safe(ref)}-customer.pdf").write_bytes(pdf)
-            draft_path(job).unlink(missing_ok=True)
-        except OSError:
-            pass
-        failed = any(x[1] is False for x in steps)
-        status.update(label="Finished with some problems" if failed else "Build complete",
-                      state="error" if failed else "complete")
-    ss.result = {"kind": "build", "ref": ref, "steps": steps, "build_pdf": pdf, "fname": pdf_name,
-                 "customer": d.get("customer_name")}
-    ss.screen = "done"
-
-
-# =====================================================================
-#  BUILDS TAB (office / internal engineers)
-# =====================================================================
-@st.cache_data(ttl=120, show_spinner=False)
-def _recent_builds(_client, field, conn=""):
-    return _client.recent_builds(field)
+    hero(hero_slot, f"{BRAND} · admin" + (" · demo mode" if any(is_mock(p) for p in ps) else ""), "Customer", "phone books",
+         "Set up customers, hand out logins and get the right LDAP settings for their phones.", None, any_online or not ps)
 
 
-def _customer_details(a):
-    try:
-        return (zoho_client().lead_details(a["id"]) if a.get("module") == "Leads"
-                else zoho_client().account_details(a["id"]))
-    except ZohoError as e:
-        ss["flash"] = ("warn", str(e))
-        d = ({"record_module": "Leads", "record_id": a["id"]} if a.get("module") == "Leads"
-             else {"record_module": "Accounts", "record_id": a["id"], "account_id": a["id"]})
-        d["account_name"] = a["name"]
-        return d
-
-
-def builds_screen():
-    with st.container(key="card-builds"):
-        section_header("1", "Start a build", "Stage 1 — build the system remotely before the install is booked")
-        if DEMO:
-            st.caption("Demo mode — pick a demo customer.")
-            for j in demo_jobs(date.today(), ENG["name"]):
-                if st.button(f"{j['account_name']}  ·  {j['account_number']}", key=f"bd_{j['account_id']}", **FULL):
-                    open_build({k: j[k] for k in ("account_id", "account_name", "account_number", "address", "postcode",
-                                                  "contact_name", "contact_phone", "contact_email")} | {"_module": "Demo"})
-                    st.rerun()
-        else:
-            term = st.text_input("Search Zoho customers and leads", placeholder="Company name…", key="build_search")
-            if term and len(term.strip()) >= 2:
-                try:
-                    found = zoho_client().search_accounts(term)
-                except ZohoError as e:
-                    found = []
-                    st.error(str(e))
-                if not found:
-                    st.caption("Nothing found — try one distinctive word.")
-                for a in found:
-                    label = (f"{a['kind']}: " if a.get("kind") else "") + a["name"] + (f"  ·  {a['number']}" if a["number"] else "") + (f"  ·  {a['postcode']}" if a["postcode"] else "")
-                    if st.button(label, key=f"bacc_{a['id']}", icon=":material/construction:", **FULL):
-                        open_build(_customer_details(a))
-                        st.rerun()
-        st.markdown("**Or start from the quote**")
-        st.caption("Upload the quote JSON from the quotation tool — the kit, software and broadband fill in, "
-                   "and it links to the Zoho customer with the same name. Bank details in the file are ignored.")
-        qup = st.file_uploader("Quote JSON", type=["json"], key="build_quote_up", label_visibility="collapsed")
-        if qup is not None and st.button("Start the build from this quote", type="primary",
-                                         icon=":material/upload_file:", key="build_quote_go", **FULL):
-            try:
-                fields, summary, company = read_quote(qup.getvalue())
-            except (ValueError, UnicodeDecodeError) as e:
-                st.error(f"Couldn't read that file: {e}")
-            else:
-                details = {"account_name": company}
-                if not DEMO and company:
-                    try:
-                        hit = [a for a in zoho_client().search_accounts(company)
-                               if a["name"].strip().lower() == company.strip().lower()]
-                        if hit:
-                            details = _customer_details(hit[0])
-                    except ZohoError:
-                        pass
-                open_build(details)
-                apply_quote(fields, summary, overwrite_customer=not ss.job.get("record_id"))
-                F["visit_type"], F["covered"] = "New installation", list(COVER_OPTIONS)
-                st.rerun()
-
-    # recent builds
-    rows, err = [], ""
-    if not DEMO:
-        try:
-            rows = _recent_builds(zoho_client(), BUILD_FIELD, str(id(zoho_client())))
-        except ZohoError as e:
-            err = str(e)
-    seen = {r["id"] for r in rows}
-    for p in sorted(HISTORY.glob("*.json"), reverse=True):  # builds done in this app that Zoho can't list yet
-        try:
-            rec = json.loads(p.read_text())
-        except Exception:
-            continue
-        if rec.get("kind") != "build" or (rec.get("account_id") and rec["account_id"] in seen):
-            continue
-        if rec.get("visit_date", "") < (date.today() - timedelta(days=60)).isoformat():
-            continue
-        seen.add(rec.get("account_id"))
-        rows.append({"id": rec.get("account_id"), "name": rec.get("customer"), "number": "", "postcode": "",
-                     "built": rec.get("visit_date"), "by": rec.get("engineer"), "local": True,
-                     "module": rec.get("record_module") or "Accounts", "ref": rec.get("ref")})
-    with st.container(key="card-recent-builds"):
-        section_header("2", "Built — ready to install", "Open the install job from the diary as normal; the build loads itself")
-        if err:
-            st.caption(f":orange[Couldn't list builds from Zoho — add the Date field '{BUILD_FIELD.replace('_', ' ')}' "
-                       f"(API name {BUILD_FIELD}) to Accounts. Builds done in this app still show below.]")
-        if not rows:
-            st.caption("No builds yet.")
-        for r in rows[:30]:
-            built = r.get("built") or ""
-            try:
-                built = date.fromisoformat(built[:10]).strftime("%d/%m/%Y")
-            except ValueError:
-                pass
-            c1, c2 = st.columns([3, 1], vertical_alignment="center")
-            with c1:
-                render_html(f"<div><b>{esc(r.get('name') or '—')}</b>"
-                            + (f" <span style='color:var(--muted)'>· {esc(r['number'])}</span>" if r.get("number") else "")
-                            + "<br>" + chip(f"Build completed {built}", "good") + chip("Ready to install", "accent")
-                            + (chip(f"by {r['by']}") if r.get("by") else "") + "</div>")
-            with c2:
-                if r.get("id") and st.button("Open build", key=f"ob_{r['id']}", icon=":material/edit:", **FULL):
-                    if DEMO or str(r["id"]).startswith("demo"):
-                        dj = next((j for j in demo_jobs(date.today(), ENG["name"]) if j["account_id"] == r["id"]), {})
-                        open_build({k: dj.get(k) for k in ("account_id", "account_name", "account_number", "address",
-                                                           "postcode", "contact_name", "contact_phone", "contact_email")}
-                                   | {"_module": "Demo"})
-                    else:
-                        open_build(_customer_details({"id": r["id"], "name": r.get("name"),
-                                                      "module": r.get("module", "Accounts")}))
-                    st.rerun()
-
-
-def link_account(account_id, module="Accounts"):
-    """Attach an unlinked job to a Zoho account (or lead) and fill any empty customer boxes from it."""
-    try:
-        details = (zoho_client().lead_details(account_id) if module == "Leads"
-                   else zoho_client().account_details(account_id))
-    except ZohoError as e:
-        ss["flash"] = ("warn", f"Couldn't load that account: {e}")
-        return
-    ss.job.update(details)
-    fill = {"customer_name": "account_name", "account_number": "account_number", "address": "address",
-            "postcode": "postcode", "contact_name": "contact_name", "contact_phone": "contact_phone",
-            "contact_email": "contact_email", "cust_sign_name": "contact_name"}
-    for fk, dk in fill.items():
-        if details.get(dk) and not (F.get(fk) or "").strip():
-            F[fk] = details[dk]
-            ss.pop(wkey(fk), None)
-    if details.get("account_name"):
-        F["customer_name"] = details["account_name"]
-        ss.pop(wkey("customer_name"), None)
-    ss.nonce = uuid.uuid4().hex[:6]  # redraw every box from the updated sheet
-    ss["flash"] = ("info", f"Linked to {details.get('account_name', 'the account')} in Zoho.")
-
-
-def _pdf_fields():
-    d = dict(F)
-    if IS_SUBBIE:
-        d["subbie_by"] = ENG.get("assigned_by", "")
-    try:
-        d["visit_date_display"] = date.fromisoformat(F["visit_date"]).strftime("%d/%m/%Y")
-    except Exception:
-        d["visit_date_display"] = F.get("visit_date", "")
-    if F.get("cust_unavailable"):
-        d["cust_sign_name"] = F.get("cust_sign_name") or "—"
-    hm = F.get("handset_models")
-    if isinstance(hm, list):  # sheets saved before the make buttons existed
-        hm = ", ".join(hm)
-    if hm == "Other" and (F.get("handset_make_other") or "").strip():
-        hm = f"Other – {F['handset_make_other'].strip()}"
-    d["handset_models"] = hm or ""
-    d["bb_lines"] = bb_lines(F)
-    return d
-
-
-# =====================================================================
-#  SYNC: Zoho + email + local record
-# =====================================================================
-def _brand_tag(d):
-    return f" — branded as {d['brand']}" if d.get("brand") and d["brand"] != BRAND_NAMES[0] else ""
-
-
-def note_text(d):
-    lines = [f"Job sheet {d.get('job_no')} — {d.get('visit_type')}" + _brand_tag(d),
-             f"Engineer: {d.get('engineer')}   Date: {d.get('visit_date_display')}   "
-             f"Time on site: {d.get('arrival') or '?'}–{d.get('finish') or '?'}",
-             f"Site contact: {d.get('contact_name') or '-'} {d.get('contact_phone') or ''}"]
-    if d.get("subbie_by") is not None:
-        lines.insert(2, f"Completed by SUBCONTRACTOR {d.get('engineer')} (sent to them by {d.get('subbie_by') or 'the office'})")
-    if d.get("show_fault"):
-        lines += ["", f"Fault reported: {d.get('fault_reported') or '-'}",
-                  f"Category: {d.get('fault_category') or '-'}   Cause: {d.get('root_cause') or '-'}",
-                  f"Outcome: {d.get('fault_outcome') or '-'}   Parts: {d.get('parts_used') or '-'}"]
-    lines += ["", "Work carried out:", d.get("work_done") or "-"]
-    cov = d.get("covered") or []
-    if "Phone system" in cov:
-        lines += ["", f"Phones: {d.get('platform') or '-'} | handsets {d.get('handsets_installed') or 0}/"
-                      f"{d.get('handsets_required') or 0} ({d.get('handset_models') or '-'}) | "
-                      f"users {d.get('users_configured') or 0}/{d.get('users_number') or 0} | DDI {d.get('ddi_range') or '-'}"]
-        if d.get("features"):
-            lines.append("Features: " + ", ".join(d["features"]))
-        if d.get("extensions"):
-            lines.append(f"Extension list: {len(d['extensions'])} users (on the PDF)")
-        if d.get("training"):
-            lines.append("Training given: " + ", ".join(d["training"]))
-    if "Broadband & network" in cov:
-        bls = d.get("bb_lines") or [d]
-        for b in bls:
-            label = "Broadband" if len(bls) == 1 else f"Broadband line {b.get('line_no')}" + (f" ({b['bb_site']})" if b.get("bb_site") else "")
-            lines += [f"{label}: {b.get('bb_type') or '-'} {b.get('provider') or ''} {b.get('package') or ''} | "
-                      f"measured {b.get('meas_down') or '?'}/{b.get('meas_up') or '?'} Mbps | router {b.get('router') or '-'} "
-                      f"SN {b.get('router_serial') or '-'} | SSID {b.get('ssid') or '-'} (password not stored here)"]
-    lines += ["", f"Outstanding: {d.get('outstanding') or 'None'}",
-              f"Follow-up needed: {d.get('followup_needed') or '-'}   Billing: {d.get('billable') or '-'}",
-              "Signed by customer: " + ("NOT SIGNED – " + (d.get("unavailable_reason") or "")
-                                        if d.get("cust_unavailable") else (d.get("cust_sign_name") or "-"))]
-    return "\n".join(lines)
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _zoho_from_addresses(_client):
-    return _client.from_addresses()
-
-
-def sender_options():
-    """(list of {email,user_name,type}, error). Zoho's list, narrowed to [email] allowed_from if set."""
-    allowed = [a.lower() for a in (secret("email", "allowed_from", []) or [])]
-    err, addrs = None, []
-    if not DEMO and zoho_client():
-        try:
-            addrs = _zoho_from_addresses(zoho_client())
-        except ZohoError as e:
-            err = str(e)
-    if allowed:
-        if addrs:
-            addrs = [a for a in addrs if a["email"].lower() in allowed]
-        else:  # token can't list addresses: trust the configured list (organisation emails)
-            addrs = [{"email": a, "user_name": BRAND["name"], "type": "org_email"} for a in allowed]
-    if not addrs and secret("smtp"):
-        cfg = secret("smtp")
-        addrs = [{"email": cfg.get("from_email", cfg.get("user")), "user_name": cfg.get("from_name", BRAND["name"]),
-                  "type": "smtp"}]
-    return addrs, err
-
-
-def default_sender(emails):
-    for cand in (ENG.get("send_as"), secret("email", "default_from")):
-        if cand and cand in emails:
-            return cand
-    return emails[0]
-
-
-def deliver(to_email, to_name, subject, html, text, attachments, linked):
-    """Send via Zoho (logged on the account). Falls back to the backup SMTP login if set up."""
-    senders, _ = sender_options()
-    sender = next((x for x in senders if x["email"].lower() == B()['send_from'].lower() and x.get("type") != "smtp"), None)
-    if sender is None:  # not listed (or the list couldn't be read): send as the organisation address anyway
-        sender = {"email": B()['send_from'], "user_name": f"{B()['name']} Support", "type": "org_email"}
-    zoho_err = None
-    if linked and sender and sender.get("type") != "smtp":
-        try:
-            z = zoho_client()
-            ids = [z.upload_file(name, data, f"{mt}/{sub}") for name, data, mt, sub in attachments]
-            rmod, rid = job_record(ss.job)
-            z.send_mail(rid, sender, [{"user_name": to_name or to_email, "email": to_email}],
-                        subject, html, ids, module=rmod)
-            return f"{to_email} — sent from {sender['email']} via Zoho"
-        except ZohoError as e:
-            zoho_err = str(e)
-    if secret("smtp"):
-        send_email(to_email, subject, html, text, attachments)
-        return f"{to_email} — sent via backup email" + (f" (Zoho said: {zoho_err})" if zoho_err else "")
-    if zoho_err:
-        raise RuntimeError(zoho_err)
-    raise RuntimeError("Not linked to a Zoho account, and no backup email is set up.")
-
-
-def send_email(to, subject, body_html, body_text, attachments):
-    cfg = secret("smtp")
-    if not cfg:
-        raise RuntimeError("Email isn't set up in Secrets ([smtp]).")
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = f"{cfg.get('from_name', B()['name'])} <{cfg.get('from_email', cfg['user'])}>"
-    msg["To"] = to
-    if B()["office_email"]:
-        msg["Reply-To"] = B()["office_email"]
-    msg.set_content(body_text)
-    msg.add_alternative(body_html, subtype="html")
-    for name, data, maintype, subtype in attachments:
-        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
-    host, port = cfg.get("host", "smtp.gmail.com"), int(cfg.get("port", 587))
-    ctx = ssl.create_default_context()
-    if port == 465:
-        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=30) as s:
-            s.login(cfg["user"], cfg["password"])
-            s.send_message(msg)
+# ============================================================ router
+role = st.session_state.get("role")
+if not role:
+    if not cfg("app", "admin_password") and not tenants():
+        st.error("This app isn't set up yet: add an [app] admin_password in Secrets.")
     else:
-        with smtplib.SMTP(host, port, timeout=30) as s:
-            s.starttls(context=ctx)
-            s.login(cfg["user"], cfg["password"])
-            s.send_message(msg)
-
-
-def thanks_html():
-    review = ""
-    if B().get("review_url"):
-        review = (f'<a href="{esc(B()["review_url"])}" style="display:inline-block;margin-top:12px;background:#00b5a3;'
-                  'color:#ffffff;text-decoration:none;font-weight:bold;padding:10px 18px;border-radius:6px">'
-                  '&#9733; Leave us a Google review</a>')
-    return f"""
-      <div style="background:#1f1450;color:#ffffff;padding:18px 22px;border-left:4px solid #00b5a3;margin-top:4px">
-        <div style="font-size:16px;font-weight:bold">Thank you for choosing {esc(B()['name'])}</div>
-        <div style="font-size:13px;line-height:1.55;color:#d9d5f5;margin-top:6px">
-          We really appreciate your business. For anything you need from here on — questions, changes or
-          support — email <a href="mailto:{esc(B()['support_email'])}" style="color:#00b5a3;font-weight:bold">{esc(B()['support_email'])}</a>
-          or call <a href="tel:{esc(B()['phone'].replace(' ', ''))}" style="color:#00b5a3;font-weight:bold">{esc(B()['phone'])}</a>
-          and our team will pick it up.</div>
-        {('<div style="font-size:13px;color:#d9d5f5;margin-top:10px">Happy with the service? A quick Google review really helps us.</div>' + review) if review else ''}
-      </div>"""
-
-
-def customer_email(d):
-    first = (d.get("cust_sign_name") or d.get("contact_name") or "").split(" ")[0] or "there"
-    done = esc(d.get("work_done") or "").replace("\n", "<br>")
-    outstanding = (d.get("outstanding") or "").strip()
-    still = (f"<p><b>Still to do:</b> {esc(outstanding)} — we'll be in touch about this.</p>" if outstanding else "")
-    html = f"""
-    <div style="font-family:Arial,sans-serif;color:#1d2333;max-width:600px">
-      <div style="background:#1f1450;color:#fff;padding:18px 22px;border-bottom:3px solid #00b5a3">
-        <div style="font-size:12px;letter-spacing:2px;color:#00b5a3;font-weight:bold">{esc(B()['name']).upper()}</div>
-        <div style="font-size:20px;font-weight:bold;margin-top:4px">Your engineer visit is complete</div>
-      </div>
-      <div style="padding:18px 22px;font-size:14px;line-height:1.55">
-        <p>Hi {esc(first)},</p>
-        <p>Thanks for having us on site today. {esc(d.get('engineer'))} has completed your
-        <b>{esc((d.get('visit_type') or 'visit').lower())}</b> at {esc(d.get('customer_name'))}.
-        Your job sheet (ref <b>{esc(d.get('job_no'))}</b>) is attached for your records.</p>
-        <p style="background:#f4f5fa;border-left:3px solid #00b5a3;padding:10px 12px"><b>Work carried out</b><br>{done}</p>
-        {still}
-        <p>If anything isn't working as it should, just reply to this email, contact our support team at
-        <a href="mailto:{esc(B()['support_email'])}" style="color:#00b5a3">{esc(B()['support_email'])}</a>
-        or call us on {esc(B()['phone'])}.</p>
-        <p>{esc(B()['signoff'])}</p>
-      </div>
-      {thanks_html()}
-    </div>"""
-    text = (f"Hi {first},\n\nThanks for having us on site today. {d.get('engineer')} has completed your "
-            f"{(d.get('visit_type') or 'visit').lower()}. Your job sheet ({d.get('job_no')}) is attached.\n\n"
-            f"Work carried out:\n{d.get('work_done')}\n\n"
-            + (f"Still to do: {outstanding}\n\n" if outstanding else "")
-            + f"Any problems, reply to this email, contact {B()['support_email']} or call {B()['phone']}.\n\n{B()['signoff']}"
-            + (f"\n\nEnjoyed working with us? Leave us a Google review: {B()['review_url']}" if B().get("review_url") else ""))
-    return html, text
-
-
-def office_email(d):
-    flags = []
-    if d.get("followup_needed") == "Yes":
-        flags.append("FOLLOW-UP VISIT NEEDED")
-    if d.get("fault_outcome") and d["fault_outcome"] != "Resolved":
-        flags.append(d["fault_outcome"].upper())
-    if d.get("cust_unavailable"):
-        flags.append("NOT SIGNED BY CUSTOMER")
-    if d.get("billable") == "Chargeable":
-        flags.append("CHARGEABLE")
-    if d.get("subbie_by") is not None:
-        flags.append("SUBCONTRACTOR")
-    body = note_text(d)
-    html = ("<div style='font-family:Arial,sans-serif;font-size:13px'>"
-            + (f"<p style='color:#b45309;font-weight:bold'>⚑ {' · '.join(flags)}</p>" if flags else "")
-            + f"<pre style='font-family:Arial,sans-serif;white-space:pre-wrap'>{esc(body)}</pre></div>")
-    return flags, html, body
-
-
-def do_sync():
-    d = _pdf_fields()
-    job = ss.job
-    linked = is_linked(job)
-    rmod, rid = job_record(job)
-    photos = prepare_photos()
-    steps = []
-    with st.status("Completing job…", expanded=True) as status:
-        st.write("Building the PDFs…")
-        cust_pdf = build_pdf(d, B(), "customer", photos)
-        office_pdf = build_pdf(d, B(), "office", photos)
-        ref = d.get("job_no") or new_ref()
-        safe_cust = _safe(d.get("customer_name") or "customer")[:40]
-        fname = f"{ref}_{safe_cust}.pdf"
-
-        # Zoho
-        if DEMO or job.get("module") == "Demo":
-            steps.append(("Saved to Zoho", None, "Demo mode — nothing was sent to Zoho"))
-        elif not F.get("save_zoho") or not rid:
-            steps.append(("Saved to Zoho", None, "Skipped — no Zoho account linked" if not rid else "Skipped"))
-        else:
-            st.write("Saving to Zoho…")
-            z = zoho_client()
-            try:
-                z.add_note(rid, f"Job sheet {ref} – {d.get('visit_type')} – {d.get('engineer')}", note_text(d), module=rmod)
-                z.attach_file(rid, fname, office_pdf, module=rmod)
-                for pname, pdata in photos:
-                    z.attach_file(rid, f"{ref}_{_safe(pname)}.jpg", pdata, "image/jpeg", module=rmod)
-                steps.append(("Saved to Zoho", True, f"Note + PDF{f' + {len(photos)} photo(s)' if photos else ''} added to {d.get('customer_name')}"))
-            except ZohoError as e:
-                steps.append(("Saved to Zoho", False, str(e)))
-            if job.get("module") not in ("Manual",) and F.get("mark_complete"):
-                try:
-                    if z.mark_completed(job["id"], job.get("module")):
-                        steps.append(("Appointment marked complete", True, f"Status set to {z.completed_status}"))
-                except ZohoError as e:
-                    steps.append(("Appointment marked complete", False, str(e)))
-
-        # Customer email
-        if F.get("email_customer") and d.get("contact_email"):
-            st.write("Emailing the customer…")
-            try:
-                h, t = customer_email(d)
-                where = deliver(d["contact_email"].strip(), d.get("contact_name"),
-                                f"Your {B()['name']} job sheet – {ref}", h, t,
-                                [(fname, cust_pdf, "application", "pdf")], linked)
-                steps.append(("Customer emailed", True, where))
-            except Exception as e:
-                steps.append(("Customer emailed", False, str(e)))
-        else:
-            steps.append(("Customer emailed", None, "Skipped"))
-
-        # Office email
-        if F.get("email_office") and B()["office_email"]:
-            st.write("Emailing the office…")
-            try:
-                flags, h, t = office_email(d)
-                subj = f"Job sheet {ref} – {d.get('customer_name')} – {d.get('visit_type')}"
-                if _brand_tag(d):
-                    subj = f"[{d['brand']}] " + subj
-                if flags:
-                    subj = f"[{flags[0]}] " + subj
-                atts = [(fname, office_pdf, "application", "pdf")]
-                where = deliver(B()["office_email"], "Office", subj, h, t, atts, linked)
-                steps.append(("Office emailed", True, where))
-            except Exception as e:
-                steps.append(("Office emailed", False, str(e)))
-        else:
-            steps.append(("Office emailed", None, "Skipped"))
-
-        # Local record
-        try:
-            (HISTORY / f"{_safe(ref)}-customer.pdf").write_bytes(cust_pdf)
-            (HISTORY / f"{_safe(ref)}.json").write_text(json.dumps({
-                "ref": ref, "job_id": job["id"], "customer": d.get("customer_name"), "engineer": ENG["name"],
-                "visit_type": d.get("visit_type"), "visit_date": F.get("visit_date"),
-                "synced_at": datetime.now(UK).isoformat(), "steps": steps}, default=str))
-            draft_path(job).unlink(missing_ok=True)
-        except OSError:
-            pass
-        failed = any(s[1] is False for s in steps)
-        status.update(label="Finished with some problems" if failed else "Job complete",
-                      state="error" if failed else "complete")
-    ss.result = {"ref": ref, "steps": steps, "cust_pdf": cust_pdf, "office_pdf": office_pdf,
-                 "fname": fname, "customer": d.get("customer_name")}
-    ss.screen = "done"
-
-
-# =====================================================================
-#  DONE SCREEN
-# =====================================================================
-def done_screen():
-    r = ss.result
-    failed = [s for s in r["steps"] if s[1] is False]
-    if r.get("kind") == "build":
-        with st.container(key="card-done"):
-            section_header("!" if failed else "✓", f"Build {r['ref']} " + ("— needs attention" if failed else "complete"),
-                           r["customer"] or "")
-            rows = ""
-            for label, ok, detail in r["steps"]:
-                cls, ico = ("ok", "✓") if ok else (("fail", "!") if ok is False else ("skip", "–"))
-                rows += (f'<div class="pe-step-row"><div class="ico {cls}">{ico}</div><div><div class="l">{esc(label)}</div>'
-                         f'<div class="d">{esc(detail)}</div></div></div>')
-            render_html(rows)
-            if failed:
-                st.warning("Something didn't save to Zoho. Go back and try again — your build is still there.")
-                if st.button("Back to the build to retry", icon=":material/replay:", **FULL):
-                    ss.screen = "sheet"
-                    st.rerun()
-            else:
-                st.success("Stage 2: book the install as normal (internal engineer or subbie). When the install job is "
-                           "opened, this build fills the sheet in — including the extension list and Wi-Fi details.")
-            st.download_button("Build sheet (PDF)", data=r["build_pdf"], file_name=r["fname"], mime="application/pdf",
-                               icon=":material/download:", **FULL)
-        if st.button("Back to builds", type="primary", icon=":material/arrow_back:", **FULL):
-            ss.screen, ss.job, ss.F, ss.result = "jobs", None, {}, None
-            ss.home_mode = "Builds"
-            _recent_builds.clear()
-            st.rerun()
-        return
-    with st.container(key="card-done"):
-        section_header("!" if failed else "✓", f"Job sheet {r['ref']} sent" if not failed else f"Job sheet {r['ref']} — needs attention",
-                       r["customer"] or "")
-        rows = ""
-        for label, ok, detail in r["steps"]:
-            cls, ico = ("ok", "✓") if ok else (("fail", "!") if ok is False else ("skip", "–"))
-            rows += (f'<div class="pe-step-row"><div class="ico {cls}">{ico}</div><div><div class="l">{esc(label)}</div>'
-                     f'<div class="d">{esc(detail)}</div></div></div>')
-        render_html(rows)
-        if failed:
-            st.warning("Something didn't go through. Download the PDF below and send it to the office, "
-                       "or go back and try again when you have signal.")
-            if st.button("Back to the sheet to retry", icon=":material/replay:", **FULL):
-                ss.screen = "sheet"
-                st.rerun()
-        c1, c2 = st.columns(2)
-        c1.download_button("Customer copy", data=r["cust_pdf"], file_name=r["fname"], mime="application/pdf",
-                           icon=":material/download:", **FULL)
-        c2.download_button("Office copy", data=r["office_pdf"], file_name=r["fname"].replace(".pdf", "_office.pdf"),
-                           mime="application/pdf", icon=":material/download:", **FULL)
-    if IS_SUBBIE:
-        if not failed:
-            st.success("Thanks — that's all done. The office has your job sheet, so you can close this page.")
-        return
-    if st.button("Back to my jobs", type="primary", icon=":material/arrow_back:", **FULL):
-        ss.screen = "jobs"
-        ss.job = None
-        ss.F = {}
-        ss.result = None
-        st.rerun()
-
-
-# =====================================================================
-#  TOP BAR + ROUTER + HERO
-# =====================================================================
-with st.container(horizontal=True, vertical_alignment="center", key="topbar"):
-    who_line = esc(ENG["name"]) + (" · Subcontractor" if IS_SUBBIE else (" · Office" if IS_ADMIN else ""))
-    render_html(f'<div class="pe-brand"><div class="pe-logo">{ICON_TOOL}</div><div><div class="n">{esc(BRAND["name"])} Job Sheets</div>'
-                f'<div class="u">{who_line}</div></div></div>')
-    if not IS_SUBBIE and st.button("Log out", key="logout", icon=":material/logout:"):
-        save_draft()
-        for k in list(ss.keys()):
-            del ss[k]
-        st.rerun()
-
-if IS_SUBBIE and ss.get("_subbie_job") is not None:
-    open_job(ss.pop("_subbie_job"))
-    st.rerun()
-
-hero_slot = st.empty()
-flash = ss.pop("flash", None)
-if flash:
-    (st.warning if flash[0] == "warn" else st.info)(flash[1])
-
-if ss.screen == "done" and ss.result:
-    done_screen()
-elif ss.screen == "sheet" and ss.job:
-    sheet_screen()
-elif IS_SUBBIE:  # no diary for subcontractors — only the job they were sent
-    subbie_stop("Job sheet", "Please open the link the office sent you.")
+        login_screen()
+elif role == "admin":
+    if st.session_state.get("admin_as") in tenants():
+        tenant_view(st.session_state["admin_as"], as_admin=True)
+    else:
+        admin_view()
 else:
-    ss.screen = "jobs"
-    jobs_screen()
-
-# hero rendered last so the stepper reflects this run
-screen = ss.screen
-is_build_view = (screen == "sheet" and building()) or (screen == "done" and (ss.result or {}).get("kind") == "build") \
-    or (screen == "jobs" and ss.get("home_mode") == "Builds" and not IS_SUBBIE)
-if is_build_view:
-    states = {"jobs": ["active", "", ""], "sheet": ["done", "active", ""],
-              "done": ["done", "done", "done"]}[screen]
-    labels = ["Pick customer", "Build", "Saved to Zoho"]
-else:
-    sheet_ok = screen == "sheet" and not [p for p in problems() if "signature" not in p.lower() and "sign-off" not in p.lower()]
-    signed = screen == "sheet" and bool(F.get("sig_engineer")) and (bool(F.get("sig_customer")) or bool(F.get("cust_unavailable")))
-    states = {
-        "jobs": ["active", "", "", ""],
-        "sheet": ["done", "done" if sheet_ok else "active", "done" if signed else ("active" if sheet_ok else ""), ""],
-        "done": ["done", "done", "done", "done"],
-    }[screen]
-    labels = ["Pick job", "Fill in", "Sign off", "Synced"]
-stepper = ""
-for i, (lab, stt) in enumerate(zip(labels, states)):
-    if i:
-        stepper += '<div class="pe-step-sep"></div>'
-    stepper += f'<div class="pe-step {stt}"><div class="num">{"✓" if stt == "done" else i + 1}</div><span class="lb">{lab}</span></div>'
-hour = datetime.now(UK).hour
-greet = "Morning" if hour < 12 else ("Afternoon" if hour < 17 else "Evening")
-first = ENG["name"].split(" ")[0]
-if screen == "jobs" and is_build_view:
-    title, sub = f"{greet}, <span>{esc(first)}</span>", "Stage 1 — build a customer's system remotely, ready for the install."
-elif screen == "jobs":
-    title, sub = f"{greet}, <span>{esc(first)}</span>", "Your jobs from Zoho. Open one to start the job sheet."
-elif screen == "sheet" and building():
-    title = f"{esc(F.get('customer_name') or 'New customer')} <span>build</span>"
-    sub = "Remote build — no customer sign-off at this stage"
-elif screen == "sheet":
-    title = f"{esc(F.get('customer_name') or 'New job')} <span>job sheet</span>"
-    sub = esc(F.get("visit_type") or "")
-    if IS_SUBBIE:
-        sub = (f"Hi {esc(first)} — fill this in on site, get the customer to sign, then press "
-               f"Complete &amp; sync job. It goes straight to the {esc(B()['name'])} office.")
-else:
-    bad = ss.result and any(x[1] is False for x in ss.result["steps"])
-    title, sub = (("Nearly <span>done</span>", "Some steps need attention — see below.") if bad
-                  else ("All <span>done</span>", "The build is saved and ready for the install." if is_build_view
-                        else "The job sheet has been sent."))
-eyebrow = ('<span class="dot demo"></span>Demo mode — not connected to Zoho' if DEMO
-           else '<span class="dot"></span>Connected to Zoho')
-render_html(f'<div class="pe-hero"><div><div class="pe-eyebrow">{eyebrow}</div><div class="pe-title">{title}</div>'
-            f'<div class="pe-sub">{sub}</div></div><div class="pe-stepper">{stepper}</div></div>', hero_slot)
+    tenant_view(st.session_state["tenant"])
