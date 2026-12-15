@@ -19,13 +19,13 @@ from __future__ import annotations
 import json
 import re
 import time
-from datetime import date, datetime, time as dtime, timedelta
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
 
 UK = ZoneInfo("Europe/London")
-CODE_VERSION = "2026-11-30.1"  # bump when this file changes
+CODE_VERSION = "2026-12-15.1"  # bump when this file changes
 
 
 class ZohoError(Exception):
@@ -807,6 +807,91 @@ class ZohoClient:
                         "number": a.get("Account_Number") or "",
                         "town": a.get("Shipping_City") or "", "postcode": a.get("Shipping_Code") or "",
                         "built": str(a.get(field) or "")[:10]})
+        return out
+
+    # ------------------------------------------------------------ subbie link registry (kept as Zoho notes)
+    def _coql(self, q):
+        return self._req("POST", "coql", json={"select_query": q}).get("data") or []
+
+    def booking_exists(self, module, rid) -> bool:
+        try:
+            return bool(self._get_record(module, rid))
+        except ZohoError:
+            return False
+
+    def link_notes(self, days=45) -> list[dict]:
+        """The 'Job sent to subcontractor' notes the app leaves on customers — one per link sent."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        rows = self._coql("select id, Note_Title, Note_Content, Parent_Id, Created_Time from Notes "
+                          "where Note_Title like 'Job sent to subcontractor%' and "
+                          f"Created_Time >= '{since}' order by Created_Time desc limit 200")
+        out = []
+        for r in rows:
+            par = r.get("Parent_Id") or {}
+            out.append({"title": r.get("Note_Title") or "", "content": r.get("Note_Content") or "",
+                        "created": r.get("Created_Time") or "", "parent_id": par.get("id"),
+                        "parent_module": ((par.get("module") or {}).get("api_name")) or "Accounts"})
+        return out
+
+    def customer_for_link(self, name, created_ts) -> tuple | None:
+        """Older links don't carry the customer: find it from the note left when the link was made."""
+        lo = datetime.fromtimestamp(created_ts - 90, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        hi = datetime.fromtimestamp(created_ts + 300, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        rows = self._coql("select Note_Title, Parent_Id, Created_Time from Notes where Note_Title like "
+                          f"'Job sent to subcontractor%' and Created_Time between '{lo}' and '{hi}' limit 50")
+        want = " ".join(str(name).split()).lower()
+        for r in rows:
+            t = (r.get("Note_Title") or "").split("–", 1)[-1].split("[link")[0]
+            if " ".join(t.split()).lower() == want and (r.get("Parent_Id") or {}).get("id"):
+                par = r["Parent_Id"]
+                return ((par.get("module") or {}).get("api_name") or "Accounts", par["id"])
+        return None
+
+    def relink_for(self, k) -> dict | None:
+        """The latest re-link the office saved for link key k, or None."""
+        if not k or not re.fullmatch(r"[0-9a-f]{4,12}", str(k)):
+            return None
+        rows = self._coql("select Note_Content, Created_Time from Notes where Note_Title = "
+                          f"'Subbie link re-linked [link {k}]' order by Created_Time desc limit 1")
+        for r in rows:
+            m = re.search(r"\[booking (\w+):(\d+)\]", r.get("Note_Content") or "")
+            if m:
+                return {"m": m.group(1), "i": m.group(2)}
+        return None
+
+    def save_relink(self, k, parent_module, parent_id, new_m, new_i, text):
+        return self.add_note(parent_id, f"Subbie link re-linked [link {k}]",
+                             f"{text}\n\n[booking {new_m}:{new_i}]", module=parent_module)
+
+    def customer_bookings(self, module, rid, days_back=30) -> list[dict]:
+        """Meetings and deal appointments for a customer, so a link can be pointed at the right one."""
+        since = (datetime.now(timezone.utc) - timedelta(days=days_back)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+        parents = [str(rid)]
+        if module == "Accounts":
+            try:
+                parents += [d["id"] for d in self._coql(
+                    f"select id from Deals where Account_Name = '{rid}' limit 50")]
+            except ZohoError:
+                pass
+        out = []
+        try:
+            ids = ", ".join(f"'{p}'" for p in parents)
+            for e in self._coql("select id, Event_Title, Start_DateTime, Owner from Events "
+                                f"where What_Id in ({ids}) and Start_DateTime >= '{since}' "
+                                "order by Start_DateTime asc limit 50"):
+                out.append({"m": "Events", "i": e["id"], "title": e.get("Event_Title") or "Meeting",
+                            "start": e.get("Start_DateTime") or "", "kind": "Meeting"})
+        except ZohoError:
+            pass
+        if module == "Accounts" and self.deal_date_field:
+            try:
+                for d in self._coql(f"select id, Deal_Name, {self.deal_date_field}, Stage from Deals "
+                                    f"where Account_Name = '{rid}' and {self.deal_date_field} >= '{since}' limit 20"):
+                    out.append({"m": "Deals", "i": d["id"], "title": d.get("Deal_Name") or "Deal",
+                                "start": d.get(self.deal_date_field) or "", "kind": f"Deal · {d.get('Stage') or ''}"})
+            except ZohoError:
+                pass
+        out.sort(key=lambda b: b["start"])
         return out
 
     # ------------------------------------------------------------ email via Zoho
