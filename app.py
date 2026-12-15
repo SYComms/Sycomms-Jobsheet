@@ -1133,6 +1133,49 @@ def subbie_stop(title, msg):
     st.stop()
 
 
+def link_customer(payload):
+    """(module, id) of the customer a link belongs to — carried in newer links, looked up for older ones."""
+    if payload.get("a"):
+        return payload.get("am") or "Accounts", payload["a"]
+    try:
+        return zoho_client().customer_for_link(payload.get("n", ""), float(payload.get("t") or 0))
+    except ZohoError:
+        return None
+
+
+def resolve_link(payload):
+    """Load the job a subbie link points at: the office's re-link if there is one, else the original booking,
+    else (booking deleted) the customer's account. The job keeps the link's original ID so drafts and the
+    'already sent' check carry on working whichever booking it ends up on."""
+    z = zoho_client()
+    try:
+        target = z.relink_for(payload.get("k"))
+    except ZohoError:
+        target = None
+    m, i = (target["m"], target["i"]) if target else (payload["m"], payload["i"])
+    try:
+        job = z.load_job(m, i)
+        if target:
+            job["notes"] = ("Note: the office has updated the booking for this job — the details below are the latest."
+                            + ("\n\n" + job["notes"] if job.get("notes") else ""))
+    except ZohoError as e:
+        if "no longer exists" not in str(e):
+            raise
+        cust = link_customer(payload)
+        if not cust:
+            raise
+        job = z.load_job(*cust)
+        job["title"] = "Install / site visit"
+        if payload.get("w"):
+            job["start"] = payload["w"]
+        job["notes"] = ("Note: the diary booking for this job has been changed in Zoho since this link was sent — "
+                        "carry on as normal, the job sheet still goes to the right customer."
+                        + ("\n\n" + job["notes"] if job.get("notes") else ""))
+    job["booking"] = {"m": job.get("module"), "i": job.get("id")}
+    job["id"] = payload["i"]
+    return job
+
+
 def subbie_entry(tok):
     """Someone opened a subcontractor link: show that one job and nothing else."""
     if ss.get("subbie_token") == tok and "engineer" in ss:
@@ -1153,23 +1196,11 @@ def subbie_entry(tok):
             if not zoho_client():
                 subbie_stop("Link not available", "The app isn't connected to Zoho at the moment.")
             with st.spinner("Loading your job…"):
-                try:
-                    job = zoho_client().load_job(payload["m"], payload["i"])
-                except ZohoError as e:
-                    if "no longer exists" not in str(e) or not payload.get("a"):
-                        raise
-                    # the diary booking was deleted or moved in Zoho — open the same job on the customer instead
-                    job = zoho_client().load_job(payload.get("am") or "Accounts", payload["a"])
-                    job.update({"id": payload["i"], "title": "Install / site visit"})
-                    if payload.get("w"):
-                        job["start"] = payload["w"]
-                    job["notes"] = ("Note: the diary booking for this job has been changed in Zoho since this link was "
-                                    "sent — carry on as normal, the job sheet still goes to the right customer."
-                                    + ("\n\n" + job["notes"] if job.get("notes") else ""))
+                job = resolve_link(payload)
     except ZohoError as e:
         if "no longer exists" in str(e):
             subbie_stop("Job not found", "The booking for this job has been removed or moved in Zoho since this link "
-                        "was sent. Please ask the office to send you a new link.")
+                        "was sent. Please ask the office to re-link it (your link will then work again).")
         subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
     except (StopIteration, ValueError) as e:
         subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
@@ -1451,10 +1482,11 @@ def subbie_panel(job):
                         with st.spinner("Noting it on the Zoho account…"):
                             if rid:
                                 zoho_client().add_note(
-                                    rid, f"Job sent to subcontractor – {name}",
+                                    rid, f"Job sent to subcontractor – {name} [link {payload['k']}]",
                                     f"{job.get('title') or 'Job'} was sent to subcontractor {name} by {ENG['name']} "
                                     f"to complete the job sheet. Their link works until {until}."
-                                    + (f"\n\nInstructions given: {note.strip()}" if (note or '').strip() else ""),
+                                    + (f"\n\nInstructions given: {note.strip()}" if (note or '').strip() else "")
+                                    + f"\n\n[booking {job['module']}:{jid}] [until {int(exp)}]",
                                     module=rmod)
                     except ZohoError:
                         pass
@@ -1478,12 +1510,155 @@ def subbie_panel(job):
                        f"{sent.get('until', '?')}. Creating a new link doesn't cancel the old one.")
 
 
+# =====================================================================
+#  OFFICE: CHECK & RE-LINK SUBBIE LINKS (the subbie's URL never changes)
+# =====================================================================
+def _fmt_start(v):
+    try:
+        return datetime.fromisoformat(str(v)).astimezone(UK).strftime("%a %-d %b %Y, %H:%M")
+    except (ValueError, TypeError):
+        return str(v or "")[:16] or "no date"
+
+
+def _customer_name(z, mod, rid):
+    try:
+        r = z._get_record(mod, rid)
+        return r.get("Account_Name") or r.get("Company") or r.get("Full_Name") or "Customer"
+    except ZohoError:
+        return "Customer"
+
+
+def check_links():
+    """Every unexpired link sent in the last 45 days (from the notes it left in Zoho) and whether
+    the booking it points at still exists."""
+    z = zoho_client()
+    seen, out, now = set(), [], time.time()
+    for n in z.link_notes():
+        mk = re.search(r"\[link ([0-9a-f]+)\]", n["title"])
+        mb = re.search(r"\[booking (\w+):(\d+)\]", n["content"])
+        mu = re.search(r"\[until (\d+)\]", n["content"])
+        if not mk or not mb or mk.group(1) in seen:
+            continue  # links made before this update can be re-linked by pasting them below
+        seen.add(mk.group(1))
+        if mu and float(mu.group(1)) < now:
+            continue
+        name = n["title"].split("–", 1)[-1].split("[link")[0].strip()
+        try:
+            target = z.relink_for(mk.group(1))
+        except ZohoError:
+            target = None
+        m, i = (target["m"], target["i"]) if target else (mb.group(1), mb.group(2))
+        out.append({"k": mk.group(1), "n": name, "m": m, "i": i, "relinked": bool(target),
+                    "am": n["parent_module"], "a": n["parent_id"], "sent": n["created"],
+                    "ok": z.booking_exists(m, i)})
+    return out
+
+
+def relink_editor(r):
+    z = zoho_client()
+    if not r.get("a"):
+        st.error("Couldn't work out which customer this link is for. Please send them a new link instead.")
+        return
+    if "cust" not in r:
+        r["cust"] = _customer_name(z, r["am"], r["a"])
+        r["ok"] = r.get("ok", z.booking_exists(r["m"], r["i"]))
+    with st.container(border=True):
+        st.markdown(f"**{esc(r['n'])}** · {esc(r['cust'])}")
+        st.caption(("Currently points at a booking that **no longer exists** in Zoho." if not r["ok"] else
+                    "Currently points at a booking that still exists.")
+                   + (" (It has been re-linked before.)" if r.get("relinked") else ""))
+        ck = f"bk_{r['k']}"
+        if ck not in ss:
+            with st.spinner("Finding this customer's bookings…"):
+                try:
+                    ss[ck] = z.customer_bookings(r["am"], r["a"])
+                except ZohoError as e:
+                    st.error(str(e))
+                    ss[ck] = []
+        books = ss[ck]
+        opts = [f"{_fmt_start(b['start'])} · {b['title']} ({b['kind']})" for b in books]
+        opts.append("No booking — just open it on the customer's account")
+        default = next((n for n, b in enumerate(books) if b["i"] == r["i"]), None)
+        pick = st.radio("Point this link at", opts, index=default if default is not None else 0,
+                        key=f"rl_pick_{r['k']}")
+        if st.button("Save re-link", type="primary", icon=":material/link:", key=f"rl_save_{r['k']}", **FULL):
+            n = opts.index(pick)
+            m, i = (books[n]["m"], books[n]["i"]) if n < len(books) else (r["am"], r["a"])
+            try:
+                z.save_relink(r["k"], r["am"], r["a"], m, i,
+                              f"The job sheet link sent to {r['n']} was re-linked by {ENG['name']} to: {pick}. "
+                              "The subbie's link stays the same.")
+                st.success(f"Done — {r['n']}'s link now opens: {pick}. Their link hasn't changed.")
+                ss.pop("link_check", None)
+                ss.pop("relink", None)
+                ss.pop(ck, None)
+            except ZohoError as e:
+                st.error(f"Couldn't save the re-link: {e}")
+
+
+def relink_panel():
+    with st.expander("Subbie links — check & re-link", icon=":material/link:"):
+        st.caption("If a booking is deleted or re-created in Zoho after a subbie link went out, point the link at "
+                   "the new booking here. The subbie keeps using exactly the same link.")
+        if DEMO:
+            st.caption("Not available in demo mode.")
+            return
+        if st.button("Check links sent in the last 45 days", icon=":material/fact_check:", key="rl_check", **FULL):
+            with st.spinner("Checking each link's booking in Zoho…"):
+                try:
+                    ss.link_check = check_links()
+                except ZohoError as e:
+                    st.error(str(e))
+        rows = ss.get("link_check")
+        if rows is not None:
+            broken = [r for r in rows if not r["ok"]]
+            if not rows:
+                st.caption("No live links found (links sent before this update don't show here — paste them below).")
+            elif not broken:
+                st.success(f"All {len(rows)} live link(s) point at a booking that still exists.")
+            for r in broken:
+                c1, c2 = st.columns([3, 1], vertical_alignment="center")
+                with c1:
+                    if "cust" not in r:
+                        r["cust"] = _customer_name(zoho_client(), r["am"], r["a"])
+                    render_html(f"<div><b>{esc(r['cust'])}</b> · sent to {esc(r['n'])} "
+                                f"<span style='color:var(--muted)'>({_fmt_start(r['sent'])})</span><br>"
+                                + chip("Booking missing", "warn") + "</div>")
+                with c2:
+                    if st.button("Re-link", key=f"rl_{r['k']}", icon=":material/link:", **FULL):
+                        ss.relink = r
+        pasted = st.text_input("…or paste a subbie link to check / re-link it", key="rl_paste",
+                               placeholder="https://…streamlit.app/?job=…")
+        if pasted and "job=" in pasted:
+            tok = urllib.parse.unquote(pasted.split("job=", 1)[1].split("&", 1)[0]).strip()
+            payload, err = read_subbie_token(tok)
+            if payload is None:
+                st.error(err)
+            else:
+                if err:
+                    st.warning(err + " Re-linking won't help — send a new link.")
+                if not ss.get("relink") or ss.relink.get("k") != payload.get("k"):
+                    cust = link_customer(payload)
+                    try:
+                        target = zoho_client().relink_for(payload.get("k"))
+                    except ZohoError:
+                        target = None
+                    m, i = (target["m"], target["i"]) if target else (payload["m"], payload["i"])
+                    ss.relink = {"k": payload.get("k"), "n": payload.get("n", ""), "m": m, "i": i,
+                                 "relinked": bool(target), "am": cust[0] if cust else None,
+                                 "a": cust[1] if cust else None}
+        if ss.get("relink"):
+            relink_editor(ss.relink)
+
+
 def jobs_screen():
     mode = st.segmented_control("Mode", ["Installs & visits", "Builds"], default=ss.get("home_mode", "Installs & visits"),
                                 key="home_mode_t", required=True, label_visibility="collapsed")
     ss.home_mode = mode
     if mode == "Builds":
         return builds_screen()
+    if IS_ADMIN:
+        relink_panel()
     client = None if DEMO else zoho_client()
     deals_mode = bool(client and client.is_deals)
     c1, c2, c3 = st.columns([1.3, 1, 0.8], vertical_alignment="bottom")
