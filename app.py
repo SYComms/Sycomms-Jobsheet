@@ -1153,8 +1153,25 @@ def subbie_entry(tok):
             if not zoho_client():
                 subbie_stop("Link not available", "The app isn't connected to Zoho at the moment.")
             with st.spinner("Loading your job…"):
-                job = zoho_client().load_job(payload["m"], payload["i"])
-    except (ZohoError, StopIteration, ValueError) as e:
+                try:
+                    job = zoho_client().load_job(payload["m"], payload["i"])
+                except ZohoError as e:
+                    if "no longer exists" not in str(e) or not payload.get("a"):
+                        raise
+                    # the diary booking was deleted or moved in Zoho — open the same job on the customer instead
+                    job = zoho_client().load_job(payload.get("am") or "Accounts", payload["a"])
+                    job.update({"id": payload["i"], "title": "Install / site visit"})
+                    if payload.get("w"):
+                        job["start"] = payload["w"]
+                    job["notes"] = ("Note: the diary booking for this job has been changed in Zoho since this link was "
+                                    "sent — carry on as normal, the job sheet still goes to the right customer."
+                                    + ("\n\n" + job["notes"] if job.get("notes") else ""))
+    except ZohoError as e:
+        if "no longer exists" in str(e):
+            subbie_stop("Job not found", "The booking for this job has been removed or moved in Zoho since this link "
+                        "was sent. Please ask the office to send you a new link.")
+        subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
+    except (StopIteration, ValueError) as e:
         subbie_stop("Job not found", f"We couldn't load this job ({e}). Please contact the office.")
     if payload.get("s"):
         job["notes"] = ("Instructions from the office:\n" + payload["s"].strip()
@@ -1409,20 +1426,29 @@ def subbie_panel(job):
             else:
                 now = time.time()
                 exp = now + LINK_DAYS.get(days or "7 days", 7) * 86400
-                tok = make_subbie_token({"m": job["module"], "i": jid, "n": name, "b": ENG["name"],
-                                         "t": int(now), "x": int(exp), "s": (note or "").strip()[:400],
-                                         "k": uuid.uuid4().hex[:6], "br": brand or BRAND_NAMES[0]})
+                full, rmod, rid = job, None, None
+                if not DEMO and job.get("module") != "Demo":
+                    try:  # find the customer, so the link still works if the booking is later deleted
+                        full = zoho_client().hydrate(dict(job)) if not job.get("hydrated") else job
+                        rmod, rid = job_record(full)
+                    except ZohoError:
+                        pass
+                payload = {"m": job["module"], "i": jid, "n": name, "b": ENG["name"],
+                           "t": int(now), "x": int(exp), "s": (note or "").strip()[:400],
+                           "k": uuid.uuid4().hex[:6], "br": brand or BRAND_NAMES[0]}
+                if rid:
+                    payload |= {"a": str(rid), "am": rmod,
+                                "w": (full.get("start") or "")[:25], "c": (full.get("account_name") or "")[:60]}
+                tok = make_subbie_token(payload)
                 base = app_base_url()
                 url = f"{base}/?job={tok}" if base else f"?job={tok}"
                 until = datetime.fromtimestamp(exp, UK).strftime("%a %-d %b, %H:%M")
                 ss.setdefault("sub_links", {})[jid] = {"url": url, "name": name, "until": until}
                 record_assignment(jid, {"name": name, "by": ENG["name"], "at": datetime.now(UK).isoformat(),
                                         "until": until})
-                if not DEMO and job.get("module") != "Demo":
+                if rid:
                     try:  # leave a note on the customer's Zoho record so the office can see who's going
                         with st.spinner("Noting it on the Zoho account…"):
-                            full = zoho_client().hydrate(dict(job)) if not job.get("hydrated") else job
-                            rmod, rid = job_record(full)
                             if rid:
                                 zoho_client().add_note(
                                     rid, f"Job sent to subcontractor – {name}",
